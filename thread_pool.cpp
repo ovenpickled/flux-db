@@ -10,12 +10,12 @@ static void *worker(void *arg) {
       pthread_cond_wait(&tp -> not_empty, &tp -> mu);
     }
 
-    // got the job
+    // got the job? YES!
     Work w = tp -> queue.front();
     tp -> queue.pop_front();
     pthread_mutex_unlock(&tp -> mu);
 
-    // do the work
+    // do the work!  "oh nooo"
     w.f(w.arg);
   }
   return NULL;
