@@ -40,8 +40,16 @@ $ ./client zquery zset 1 "" 0 10
 (arr) end
 '''
 
+import os
 import shlex
+import shutil
 import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from flux_client import Server  # noqa: E402
 
 cmds = []
 outputs = []
@@ -57,6 +65,16 @@ for x in lines:
         outputs[-1] = outputs[-1] + x + '\n'
 
 assert len(cmds) == len(outputs)
-for cmd, expect in zip(cmds, outputs):
-    out = subprocess.check_output(shlex.split(cmd)).decode('utf-8')
-    assert out == expect, f'cmd:{cmd} out:{out} expect:{expect}'
+
+# run against a private server so the expected outputs always start from empty state
+data_dir = tempfile.mkdtemp(prefix="fluxcmds.")
+server = Server(data_dir).start()
+env = dict(os.environ, FLUX_PORT=str(server.port))
+try:
+    for cmd, expect in zip(cmds, outputs):
+        out = subprocess.check_output(shlex.split(cmd), env=env).decode('utf-8')
+        assert out == expect, f'cmd:{cmd} out:{out} expect:{expect}'
+finally:
+    server.stop()
+    shutil.rmtree(data_dir, ignore_errors=True)
+print("test_cmds: all cases passed")

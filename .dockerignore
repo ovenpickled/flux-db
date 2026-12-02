@@ -1,4 +1,4 @@
-aof.log
+wal.log
 *.o
 build/
 .git/
