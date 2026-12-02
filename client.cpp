@@ -10,6 +10,7 @@
 #include <assert.h>
 #include <string>
 #include <vector>
+#include <netdb.h>
 
 static void msg(const char *msg){
 	fprintf(stderr, "%s\n", msg);
@@ -48,7 +49,7 @@ static int32_t write_all(int fd, const char *buf, size_t n) {
 	return 0;
 }
 
-const size_t k_max_msg = 4096;
+const size_t k_max_msg = 32 << 20;      // matches the server limit
 
 static int32_t send_req(int fd, const std::vector<std::string> &cmd) {
 	uint32_t len = 4;
@@ -59,7 +60,7 @@ static int32_t send_req(int fd, const std::vector<std::string> &cmd) {
 		return -1;
 	}
 
-	char wbuf[4 + k_max_msg];
+	std::vector<char> wbuf(4 + (size_t)len);
 	memcpy(&wbuf[0], &len, 4);
 	uint32_t n = (uint32_t)cmd.size();
 	memcpy(&wbuf[4], &n, 4);
@@ -70,7 +71,7 @@ static int32_t send_req(int fd, const std::vector<std::string> &cmd) {
 		memcpy(&wbuf[cur + 4], s.data(), s.size());
 		cur += 4 + s.size();
 	}
-	return write_all(fd, wbuf, 4 + len);
+	return write_all(fd, wbuf.data(), 4 + (size_t)len);
 }
 
 enum {
@@ -174,9 +175,9 @@ static int32_t print_response(const uint8_t *data, size_t size) {
 static int32_t read_res(int fd) {
   
   // 4 bytes header
-	char rbuf[4 + k_max_msg];
+	std::vector<char> rbuf(4);
 	errno = 0;
-	int32_t err = read_full(fd, rbuf, 4);
+	int32_t err = read_full(fd, rbuf.data(), 4);
 	if (err) {
 		if (errno == 0) {
 			msg("EOF");
@@ -187,21 +188,22 @@ static int32_t read_res(int fd) {
 	}
 
 	uint32_t len = 0;
-	memcpy(&len, rbuf, 4);
+	memcpy(&len, rbuf.data(), 4);
 	if (len > k_max_msg) {
 		msg("too long");
 		return -1;
 	}
 
 	// the reply body
-	err = read_full(fd, &rbuf[4], len);
+	rbuf.resize(4 + (size_t)len);
+	err = read_full(fd, rbuf.data() + 4, len);
 	if (err) {
 		msg("read() error");
 		return err;
 	}
 
 	// print the result
-  int32_t rv = print_response((uint8_t *)&rbuf[4], len);
+  int32_t rv = print_response((uint8_t *)rbuf.data() + 4, len);
   if (rv > 0 && (uint32_t)rv != len) {
     msg("bad response");
     rv = -1;
@@ -216,10 +218,24 @@ int main(int argc, char **argv) {
 		die("socket()");
 	}
 
+	// FLUX_HOST / FLUX_PORT select the server (defaults: 127.0.0.1:1234)
+	const char *host = getenv("FLUX_HOST");
+	const char *port_s = getenv("FLUX_PORT");
+	int port = port_s ? atoi(port_s) : 1234;
 	struct sockaddr_in addr = {};
 	addr.sin_family = AF_INET;
-	addr.sin_port = ntohs(1234);
-	addr.sin_addr.s_addr = ntohl(INADDR_LOOPBACK);    // 127.0.0.1
+	addr.sin_port = htons((uint16_t)port);
+	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);    // 127.0.0.1
+	if (host) {
+		struct addrinfo hints = {}, *res = NULL;
+		hints.ai_family = AF_INET;
+		hints.ai_socktype = SOCK_STREAM;
+		if (getaddrinfo(host, NULL, &hints, &res) != 0 || !res) {
+			die("getaddrinfo");
+		}
+		addr.sin_addr = ((struct sockaddr_in *)res->ai_addr)->sin_addr;
+		freeaddrinfo(res);
+	}
 	int rv = connect(fd, (const struct sockaddr *)&addr, sizeof(addr));
 	if (rv) {
 		die("connect");

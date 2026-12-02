@@ -1,13 +1,18 @@
 FROM debian:bookworm-slim AS builder
-RUN apt-get update && apt-get install -y g++ make
+RUN apt-get update && apt-get install -y --no-install-recommends g++ make && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY . .
 RUN make clean && make server client
 
 FROM debian:bookworm-slim
+# run as an unprivileged user; /data is the only writable location
+RUN useradd --system --uid 10001 --no-create-home --shell /usr/sbin/nologin fluxdb \
+ && mkdir -p /data && chown fluxdb:fluxdb /data
 WORKDIR /app
-COPY --from=builder /app/server .
-COPY --from=builder /app/client .
-RUN mkdir -p /data
+COPY --from=builder /app/server /app/client ./
+USER fluxdb
+# the write-ahead log lives in /data/wal.log: mount a volume here to keep data
+ENV FLUX_DATA_DIR=/data
+VOLUME /data
 EXPOSE 1234
 CMD ["./server"]

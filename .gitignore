@@ -47,9 +47,13 @@ test_avl
 test_offset
 test_heap
 benchmark
+test_*
 
 # AOF log
 aof.log
+
+# WAL log
+wal.log
 
 # Editor artifacts
 .vscode/
@@ -57,3 +61,4 @@ aof.log
 *.swp
 *~
 .DS_Store
+__pycache__/

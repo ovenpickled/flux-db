@@ -12,7 +12,7 @@ const BACKEND_HOST = '127.0.0.1';
 const BACKEND_PORT = parseInt(process.env.BACKEND_PORT || '1234', 10);
 const SERVER_BIN = process.env.SERVER_BIN || path.join(__dirname, '..', 'bin', 'server');
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, '..', 'data');
-const AOF_PATH = path.join(DATA_DIR, 'aof.log');
+const AOF_PATH = path.join(DATA_DIR, 'wal.log');   // write-ahead log (was aof.log before M0)
 
 const MAX_GLOBAL_CONNECTIONS = parseInt(process.env.MAX_GLOBAL_CONNECTIONS || '20', 10);
 const MAX_CONNECTIONS_PER_IP = parseInt(process.env.MAX_CONNECTIONS_PER_IP || '3', 10);

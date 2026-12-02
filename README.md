@@ -10,9 +10,9 @@
 
 Every data structure is implemented by hand, no external dependencies.
 
-The server handles multiple concurrent clients over TCP using a non-blocking, event-driven loop with `poll()`. A background thread pool handles slow work like large deletions and AOF flushing without stalling the main loop. Data survives restarts via an append-only file (AOF).
+The server handles multiple concurrent clients over TCP using a non-blocking, event-driven loop with `poll()`. A background thread pool handles slow work like large deletions and AOF flushing without stalling the main loop. Data survives restarts via a binary, CRC-checked write-ahead log (WAL).
 
-**Supported commands:** `get` · `set` · `del` · `keys` · `pexpire` · `pttl` · `zadd` · `zrem` · `zscore` · `zquery`
+**Supported commands:** `get` · `set` · `del` · `keys` · `pexpire` · `pttl` · `zadd` · `zrem` · `zscore` · `zquery` · `append` · `pexpireat`
 
 ---
 
@@ -47,7 +47,9 @@ The server handles multiple concurrent clients over TCP using a non-blocking, ev
 
 - **Deferred deletion via thread pool** - large sorted sets (`ZSet` with over 1,000 entries) are deleted in a background thread to avoid stalling the event loop. Small structures are freed inline to avoid unnecessary context switches.
 
-- **AOF with two-phase durability** - [`aof.cpp`](aof.cpp) calls `fflush()` to drain the stdio buffer to the kernel, then `fsync()` to flush the kernel buffer to disk. The fsync is queued to the thread pool once per second to avoid blocking the main loop.
+- **Write-ahead log with group commit** - [`wal.cpp`](wal.cpp) writes length-prefixed, CRC32-checked binary records (so any byte string is safe as a key or value). Commands are buffered while a batch of requests is parsed, then written with a single `write()` *before* any response for that batch is sent. `--fsync` selects durability: `always` fsyncs once per batch before replying, `everysec` (default) fsyncs from the thread pool about once a second, `no` leaves it to the OS. On startup a torn final record (a crash mid-append) is truncated; corruption anywhere else aborts startup instead of serving a partial history.
+
+- **Replayable state changes** - only commands that succeeded *and* changed state are logged. TTLs are logged as absolute wall-clock deadlines (`PEXPIRE` is rewritten to `PEXPIREAT`), and key expiry is logged as a `del`, so replaying the log reproduces exactly the live state: deadlines don't restart and expired keys don't come back.
 
 - **Sorted set implemented as AVL + hash map** - [`zset.cpp`](zset.cpp) maintains two parallel indexes per sorted set: an AVL tree keyed by `(score, name)` for range queries, and a hash map keyed by name for O(1) point lookups. Both share the same `ZNode` through embedded struct members.
 
@@ -99,6 +101,18 @@ Once the server is running on port 1234, use the client to connect:
 ./client get foo
 ```
 
+**Configuration** (flags override environment variables):
+
+| Flag | Env | Default | |
+|------|-----|---------|-|
+| `--port N` | `FLUX_PORT` | `1234` | listen port |
+| `--data-dir DIR` | `FLUX_DATA_DIR` | `.` | directory for `wal.log` (created if missing) |
+| `--fsync always\|everysec\|no` | `FLUX_FSYNC` | `everysec` | WAL durability |
+
+The client reads `FLUX_HOST` / `FLUX_PORT` (default `127.0.0.1:1234`).
+
+> **Upgrading:** the old text `aof.log` is not read. The server refuses to start on a file that isn't a Flux WAL rather than misparse it.
+
 ## Benchmarks
 
 Benchmarked on localhost using a custom pipelined benchmark tool
@@ -124,7 +138,7 @@ Environment: Arch Linux, Intel(R) Core(TM) i5-9300HF CPU @ 2.40GHz, single-threa
 ovenpickled-flux-db/
 ├── server.cpp
 ├── client.cpp
-├── aof.cpp
+├── wal.cpp
 ├── avl.cpp
 ├── hashtable.cpp
 ├── heap.cpp
@@ -139,7 +153,7 @@ ovenpickled-flux-db/
 
 **`include/`** - headers for all modules. `list.h` and `common.h` are header-only.
 
-**`tests/`** - three C++ unit test binaries (`test_avl`, `test_heap`, `test_offset`) and one Python integration test (`test_cmds.py`) that runs commands against a live server/client pair.
+**`tests/`** - four C++ unit test binaries (`test_avl`, `test_heap`, `test_offset`, `test_wal`) and Python integration tests that each spawn their own server: `test_cmds.py` (command transcript) and `test_persistence.py` (kill -9 recovery, torn/corrupt log handling, TTL and expiry replay, group commit). Run everything with `make test`.
 
 ---
 

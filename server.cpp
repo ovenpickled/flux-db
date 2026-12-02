@@ -15,6 +15,8 @@
 #include <arpa/inet.h>
 #include <sys/socket.h>
 #include <netinet/ip.h>
+#include <sys/stat.h>
+#include <sys/types.h>
 
 // C++
 #include <vector>
@@ -27,7 +29,7 @@
 #include "include/list.h"
 #include "include/heap.h"
 #include "include/thread_pool.h"
-#include "include/aof.h"
+#include "include/wal.h"
 
 
 static void msg(const char *msg) {
@@ -47,6 +49,15 @@ static uint64_t get_monotonic_msec() {
   struct timespec tv = {0, 0};
   clock_gettime(CLOCK_MONOTONIC, &tv);
   return uint64_t(tv.tv_sec) * 1000 + tv.tv_nsec / 1000 / 1000;
+}
+
+// Wall-clock time. TTL deadlines are persisted/replicated as absolute wall-clock
+// times, so they mean the same thing after a restart (and, later, on every
+// replica). The in-memory expiry heap still runs on the monotonic clock.
+static int64_t get_wall_msec() {
+  struct timespec tv = {0, 0};
+  clock_gettime(CLOCK_REALTIME, &tv);
+  return int64_t(tv.tv_sec) * 1000 + tv.tv_nsec / 1000 / 1000;
 }
 
 static void fd_set_nb(int fd) {
@@ -83,6 +94,10 @@ static void buf_consume(Buffer &buf, size_t n) {
 
 struct Conn {
 	int fd = -1;
+	// Unique, never reused. fds ARE reused, so anything that outlives a single
+	// event-loop pass (e.g. a response waiting on a Raft commit) must refer to
+	// a connection by id, never by fd.
+	uint64_t id = 0;
 
 	//applications intention for the event loop
 	bool want_read = false;
@@ -111,6 +126,8 @@ static struct {
   ThreadPool thread_pool;
 } g_data;
 
+static uint64_t g_next_conn_id = 1;
+
 //application callback when the listening socket is ready
 static int32_t handle_accept(int fd) {
 	//accept
@@ -131,6 +148,7 @@ static int32_t handle_accept(int fd) {
 	// create a 'struct Conn'
 	Conn *conn = new Conn();
 	conn -> fd = connfd;
+	conn -> id = g_next_conn_id++;
 	conn -> want_read = true;
   conn -> last_active_ms = get_monotonic_msec();
   dlist_insert_before(&g_data.idle_list, &conn -> idle_node);
@@ -435,10 +453,12 @@ static bool str2int(const std::string &s, int64_t &out) {
   return endp == s.c_str() + s.size();
 }
 
-// PEXPIRE key ttl_ms
-static void do_expire(std::vector<std::string> &cmd, Buffer &out) {
-  int64_t ttl_ms = 0;
-  if (!str2int(cmd[2], ttl_ms)) {
+// PEXPIREAT key abs_wall_ms   (abs_wall_ms < 0 removes the TTL)
+// PEXPIRE is rewritten to this form by normalize_command() before it runs, so
+// the log never contains a relative TTL.
+static void do_expire_at(std::vector<std::string> &cmd, Buffer &out) {
+  int64_t abs_ms = 0;
+  if (!str2int(cmd[2], abs_ms)) {
     return out_err(out, ERR_BAD_ARG, "expect int64");
   }
 
@@ -449,9 +469,39 @@ static void do_expire(std::vector<std::string> &cmd, Buffer &out) {
   HNode *node = hm_lookup(&g_data.db, &key.node, &entry_eq);
   if (node) {
     Entry *ent = container_of(node, Entry, node);
-    entry_set_ttl(ent, ttl_ms);
+    if (abs_ms < 0) {
+      entry_set_ttl(ent, -1);
+    } else {
+      int64_t ttl_ms = abs_ms - get_wall_msec();
+      // already past (e.g. replaying an old log): expire on the next timer pass
+      entry_set_ttl(ent, ttl_ms < 0 ? 0 : ttl_ms);
+    }
   }
   return out_int(out, node ? 1 : 0);
+}
+
+// APPEND key value  ->  new length of the string
+static void do_append(std::vector<std::string> &cmd, Buffer &out) {
+  LookupKey key;
+  key.key.swap(cmd[1]);
+  key.node.hcode = str_hash((uint8_t *)key.key.data(), key.key.size());
+
+  HNode *node = hm_lookup(&g_data.db, &key.node, &entry_eq);
+  Entry *ent = NULL;
+  if (node) {
+    ent = container_of(node, Entry, node);
+    if (ent -> type != T_STR) {
+      return out_err(out, ERR_BAD_TYP, "a non-string value exists");
+    }
+    ent -> str.append(cmd[2]);
+  } else {
+    ent = entry_new(T_STR);
+    ent -> key.swap(key.key);
+    ent -> node.hcode = key.node.hcode;
+    ent -> str.swap(cmd[2]);
+    hm_insert(&g_data.db, &ent -> node);
+  }
+  return out_int(out, (int64_t)ent -> str.size());
 }
 
 // PTTL key
@@ -607,31 +657,78 @@ static void do_zquery(std::vector<std::string> &cmd, Buffer &out) {
   out_end_arr(out, ctx, (uint32_t)n);
 }
 
+// Rewrite a client command into the exact, deterministic form that gets logged
+// and applied. Returns false (with an error already in `out`) if it is malformed.
+//   PEXPIRE key ms  ->  PEXPIREAT key <absolute wall-clock ms>
+static bool normalize_command(std::vector<std::string> &cmd, Buffer &out) {
+  if (cmd.size() == 3 && cmd[0] == "pexpire") {
+    int64_t ttl_ms = 0;
+    if (!str2int(cmd[2], ttl_ms)) {
+      out_err(out, ERR_BAD_ARG, "expect int64");
+      return false;
+    }
+    int64_t abs_ms = -1;                       // negative ttl means "no TTL"
+    if (ttl_ms >= 0) {
+      int64_t now = get_wall_msec();
+      abs_ms = (ttl_ms > INT64_MAX - now) ? INT64_MAX : now + ttl_ms;
+    }
+    cmd[0] = "pexpireat";
+    cmd[2] = std::to_string(abs_ms);
+  }
+  return true;
+}
+
+static bool is_mutating_name(const std::string &name) {
+  return name == "set" || name == "del" || name == "pexpireat" ||
+         name == "zadd" || name == "zrem" || name == "append";
+}
+
+static bool reply_is_error(const Buffer &out, size_t start) {
+  return out.size() > start && out[start] == TAG_ERR;
+}
+
+static bool reply_is_int_zero(const Buffer &out, size_t start) {
+  static const uint8_t zero[8] = {0};
+  return out.size() == start + 9 && out[start] == TAG_INT &&
+         memcmp(&out[start + 1], zero, 8) == 0;
+}
+
+// Execute one command against the state machine (and log it if it changed
+// state). This is the only function that touches the database for a request.
+//
+// Only commands that succeeded AND changed something are logged: errors and
+// no-ops (del/zrem/pexpireat on a missing key) never reach the log.
 static void do_request(std::vector<std::string> &cmd, Buffer &out) {
-  bool mutating = false;
-  std::vector<std::string> cmd_copy = cmd;
+  size_t start = out.size();
+  if (!normalize_command(cmd, out)) {
+    return;
+  }
+
+  // the handlers steal their arguments with swap(), so keep a copy to log
+  const bool may_mutate = !cmd.empty() && is_mutating_name(cmd[0]);
+  std::vector<std::string> log_cmd;
+  if (may_mutate) {
+    log_cmd = cmd;
+  }
 
 	if (cmd.size() == 2 && cmd[0] == "get") {
 		do_get(cmd, out);
 	} else if (cmd.size() == 3 && cmd[0] == "set") {
 		do_set(cmd, out);
-    mutating = true;
 	} else if (cmd.size() == 2 && cmd[0] == "del") {
 		do_del(cmd, out);
-    mutating = true;
-  } else if (cmd.size() == 3 && cmd[0] == "pexpire") {
-    do_expire(cmd, out);
-    mutating = true;
+  } else if (cmd.size() == 3 && cmd[0] == "pexpireat") {
+    do_expire_at(cmd, out);
+  } else if (cmd.size() == 3 && cmd[0] == "append") {
+    do_append(cmd, out);
   } else if (cmd.size() == 2 && cmd[0] == "pttl") {
     do_ttl(cmd, out);
 	} else if (cmd.size() == 1 && cmd[0] == "keys") {
     do_keys(cmd, out);
 	} else if (cmd.size() == 4 && cmd[0] == "zadd") {
     do_zadd(cmd, out);
-    mutating = true;
   } else if (cmd.size() == 3 && cmd[0] == "zrem") {
     do_zrem(cmd, out);
-    mutating = true;
   } else if (cmd.size() == 3 && cmd[0] == "zscore") {
     do_zscore(cmd, out);
   } else if (cmd.size() == 6 && cmd[0] == "zquery") {
@@ -639,8 +736,15 @@ static void do_request(std::vector<std::string> &cmd, Buffer &out) {
   } else {
     out_err(out, ERR_UNKNOWN, "unknown command.");
   }
-  if (mutating) {
-    aof_append(cmd_copy);
+
+  if (!may_mutate || reply_is_error(out, start)) {
+    return;
+  }
+  const std::string &name = log_cmd[0];
+  bool no_op = (name == "del" || name == "zrem" || name == "pexpireat") &&
+               reply_is_int_zero(out, start);
+  if (!no_op) {
+    wal_append(log_cmd);
   }
 }
 
@@ -766,11 +870,15 @@ static void handle_read(Conn *conn) {
 		// has a response
 		conn -> want_read = false;
 		conn -> want_write = true;
+		// group commit: one write (and, in --fsync always, one fsync) covers every
+		// command parsed from this read. No response leaves before its log record.
+		wal_sync_point();
 		return handle_write(conn);
 	}    // else: want read
 }
 
 const uint64_t k_idle_timeout_ms = 5 * 1000;
+static uint64_t g_last_fsync_ms = 0;
 
 static int32_t next_timer_ms() {
   uint64_t now_ms = get_monotonic_msec();
@@ -783,6 +891,14 @@ static int32_t next_timer_ms() {
   // TTL timers using a heap
   if (!g_data.heap.empty() && g_data.heap[0].val < next_ms) {
     next_ms = g_data.heap[0].val;
+  }
+  // WAL fsync deadline. Without this, poll() could sleep forever with
+  // un-fsynced data sitting in the page cache.
+  if (wal_mode() == WAL_FSYNC_EVERYSEC && wal_dirty()) {
+    uint64_t due = g_last_fsync_ms + 1000;
+    if (due < next_ms) {
+      next_ms = due;
+    }
   }
   // timeout value
   if (next_ms == (uint64_t)-1) {
@@ -819,6 +935,9 @@ static void process_timers() {
     Entry *ent = container_of(heap[0].ref, Entry, heap_idx);
     HNode *node = hm_delete(&g_data.db, &ent -> node, &hnode_same);
     assert(node == &ent -> node);
+    // Expiry is a state change, so it must be logged: otherwise replaying the
+    // log (or, later, a follower) would resurrect the key.
+    wal_append({"del", ent -> key});
     // fprintf(stderr, "key expired: %s\n", ent -> key.c_str());
     // delete the key
     entry_del(ent);
@@ -827,30 +946,114 @@ static void process_timers() {
       break;
     }
   }
-  // fsync AOF once per second
-  static uint64_t last_fsync_ms = 0;
-  if (now_ms - last_fsync_ms >= 1000) {
+  // background fsync, at most once per second
+  if (wal_mode() == WAL_FSYNC_EVERYSEC && wal_dirty() && now_ms - g_last_fsync_ms >= 1000) {
     thread_pool_queue(&g_data.thread_pool, [](void *) {
-        aof_flush();
+        wal_fsync_if_dirty();
     }, NULL);
-    last_fsync_ms = now_ms;
+    g_last_fsync_ms = now_ms;
   }
 }
 
-static void aof_replay_handler(std::vector<std::string> &cmd) {
-  // reuse the existing buffer and request handler
+static void wal_replay_handler(const WalRecord &rec) {
+  if (rec.type != WAL_REC_CMD) {
+    return;
+  }
+  // reuse the normal request path; wal_append() is a no-op during replay
+  std::vector<std::string> cmd = rec.cmd;
   Buffer ignored;
   do_request(cmd, ignored);
 }
 
-int main() {
+struct Config {
+  int port = 1234;
+  std::string data_dir = ".";
+  WalFsync fsync = WAL_FSYNC_EVERYSEC;
+};
+
+static void usage(const char *prog) {
+  fprintf(stderr,
+    "usage: %s [--port N] [--data-dir DIR] [--fsync always|everysec|no]\n"
+    "  env fallbacks: FLUX_PORT, FLUX_DATA_DIR, FLUX_FSYNC\n"
+    "  defaults: --port 1234 --data-dir . --fsync everysec\n", prog);
+}
+
+static bool parse_fsync(const std::string &s, WalFsync &out) {
+  if (s == "always") { out = WAL_FSYNC_ALWAYS; return true; }
+  if (s == "everysec") { out = WAL_FSYNC_EVERYSEC; return true; }
+  if (s == "no") { out = WAL_FSYNC_NO; return true; }
+  return false;
+}
+
+static bool parse_port(const std::string &s, int &out) {
+  char *endp = NULL;
+  long v = strtol(s.c_str(), &endp, 10);
+  if (s.empty() || *endp != '\0' || v < 1 || v > 65535) {
+    return false;
+  }
+  out = (int)v;
+  return true;
+}
+
+static Config parse_config(int argc, char **argv) {
+  Config cfg;
+  // environment first, flags override
+  if (const char *v = getenv("FLUX_PORT")) {
+    if (!parse_port(v, cfg.port)) { fprintf(stderr, "bad FLUX_PORT: %s\n", v); exit(2); }
+  }
+  if (const char *v = getenv("FLUX_DATA_DIR")) {
+    cfg.data_dir = v;
+  }
+  if (const char *v = getenv("FLUX_FSYNC")) {
+    if (!parse_fsync(v, cfg.fsync)) { fprintf(stderr, "bad FLUX_FSYNC: %s\n", v); exit(2); }
+  }
+  for (int i = 1; i < argc; ++i) {
+    std::string a = argv[i];
+    bool has_val = (i + 1 < argc);
+    if (a == "--help" || a == "-h") {
+      usage(argv[0]);
+      exit(0);
+    } else if (a == "--port" && has_val) {
+      if (!parse_port(argv[++i], cfg.port)) { fprintf(stderr, "bad --port: %s\n", argv[i]); exit(2); }
+    } else if (a == "--data-dir" && has_val) {
+      cfg.data_dir = argv[++i];
+    } else if (a == "--fsync" && has_val) {
+      if (!parse_fsync(argv[++i], cfg.fsync)) { fprintf(stderr, "bad --fsync: %s\n", argv[i]); exit(2); }
+    } else {
+      usage(argv[0]);
+      exit(2);
+    }
+  }
+  return cfg;
+}
+
+// mkdir -p
+static void ensure_dir(const std::string &dir) {
+  std::string cur;
+  for (size_t i = 0; i <= dir.size(); ++i) {
+    if (i == dir.size() || dir[i] == '/') {
+      if (!cur.empty() && mkdir(cur.c_str(), 0755) != 0 && errno != EEXIST) {
+        fprintf(stderr, "cannot create %s: %s\n", cur.c_str(), strerror(errno));
+        exit(1);
+      }
+    }
+    if (i < dir.size()) {
+      cur += dir[i];
+    }
+  }
+}
+
+int main(int argc, char **argv) {
+  Config cfg = parse_config(argc, argv);
+
   // initialization
   dlist_init(&g_data.idle_list);
   thread_pool_init(&g_data.thread_pool, 4);
 
-  // AOF
-  aof_open("aof.log");
-  aof_replay(&aof_replay_handler);
+  // write-ahead log: recover state before accepting any client
+  ensure_dir(cfg.data_dir);
+  std::string wal_path = cfg.data_dir + "/wal.log";
+  wal_open(wal_path.c_str(), cfg.fsync, &wal_replay_handler);
 
 	// listening socket
 	int fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -865,7 +1068,7 @@ int main() {
 	// bind
 	struct sockaddr_in addr = {};
 	addr.sin_family = AF_INET;
-	addr.sin_port = ntohs(1234);
+	addr.sin_port = htons((uint16_t)cfg.port);
 	addr.sin_addr.s_addr = ntohl(0);     // wildcard address 0.0.0.0
 	int rv = bind(fd, (const struct sockaddr *)&addr, sizeof(addr));
 	if (rv) {
@@ -953,6 +1156,9 @@ int main() {
 
     // handle timers
     process_timers();
+
+    // flush anything logged by the timers (e.g. expiry deletes)
+    wal_sync_point();
 	}      // the event loop
 	return 0;
 }
