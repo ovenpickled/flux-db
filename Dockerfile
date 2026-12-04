@@ -1,8 +1,9 @@
 FROM debian:bookworm-slim AS builder
 RUN apt-get update && apt-get install -y --no-install-recommends g++ make && rm -rf /var/lib/apt/lists/*
+ARG VERSION=dev
 WORKDIR /app
 COPY . .
-RUN make clean && make server client
+RUN make clean && make server client VERSION=${VERSION}
 
 FROM debian:bookworm-slim
 # run as an unprivileged user; /data is the only writable location
@@ -14,5 +15,6 @@ USER fluxdb
 # the write-ahead log lives in /data/wal.log: mount a volume here to keep data
 ENV FLUX_DATA_DIR=/data
 VOLUME /data
-EXPOSE 1234
+# 1234: Flux protocol, 9100: /metrics /healthz /readyz (plain HTTP)
+EXPOSE 1234 9100
 CMD ["./server"]

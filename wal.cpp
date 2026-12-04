@@ -7,6 +7,7 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <atomic>
+#include <time.h>
 
 #include "include/wal.h"
 
@@ -179,11 +180,34 @@ static struct {
   std::string buf;                    // main thread only
   std::atomic<bool> dirty{false};     // written but not fsynced
   std::atomic<bool> syncing{false};
+  // stats (main thread, except `fsyncs` which the fsync thread also bumps)
+  uint64_t records_appended = 0;
+  uint64_t bytes_written = 0;
+  uint64_t file_bytes = 0;
+  uint64_t recovered_records = 0;
+  bool torn_tail_recovered = false;
+  std::atomic<uint64_t> fsyncs{0};
 } g_wal;
+
+static Histogram g_fsync_hist(k_fsync_latency_bounds);
 
 static void wal_die(const char *what) {
   fprintf(stderr, "[wal] fatal: %s: %s\n", what, strerror(errno));
   abort();
+}
+
+static uint64_t now_ns() {
+  struct timespec tv = {0, 0};
+  clock_gettime(CLOCK_MONOTONIC, &tv);
+  return (uint64_t)tv.tv_sec * 1000000000ull + (uint64_t)tv.tv_nsec;
+}
+
+// fdatasync with latency accounting; callable from any thread
+static void timed_fdatasync() {
+  uint64_t t0 = now_ns();
+  if (fdatasync(g_wal.fd) != 0) wal_die("fdatasync");
+  g_fsync_hist.observe_ns(now_ns() - t0);
+  g_wal.fsyncs.fetch_add(1, std::memory_order_relaxed);
 }
 
 static void fsync_dir_of(const char *path) {
@@ -239,6 +263,9 @@ WalScan wal_open(const char *path, WalFsync mode,
   g_wal.fd = fd;
   g_wal.next_index = res.last_index + 1;
   g_wal.dirty = false;
+  g_wal.file_bytes = res.valid_bytes;
+  g_wal.recovered_records = res.records;
+  g_wal.torn_tail_recovered = res.torn_tail;
   fprintf(stderr, "[wal] opened %s: %llu records replayed, next index %llu\n", path,
           (unsigned long long)res.records, (unsigned long long)g_wal.next_index);
   return res;
@@ -260,6 +287,7 @@ uint64_t wal_append(const std::vector<std::string> &cmd, uint64_t term) {
   assert(g_wal.fd >= 0);
   uint64_t index = g_wal.next_index++;
   encode_record(g_wal.buf, index, term, WAL_REC_CMD, cmd);
+  g_wal.records_appended++;
   return index;
 }
 
@@ -267,10 +295,12 @@ void wal_sync_point() {
   if (g_wal.buf.empty()) return;
   assert(g_wal.fd >= 0);
   write_all_or_die(g_wal.fd, g_wal.buf.data(), g_wal.buf.size());
+  g_wal.bytes_written += g_wal.buf.size();
+  g_wal.file_bytes += g_wal.buf.size();
   g_wal.buf.clear();
   g_wal.dirty = true;
   if (g_wal.mode == WAL_FSYNC_ALWAYS) {
-    if (fdatasync(g_wal.fd) != 0) wal_die("fdatasync");
+    timed_fdatasync();
     g_wal.dirty = false;
   }
 }
@@ -279,7 +309,7 @@ void wal_fsync_if_dirty() {
   if (g_wal.fd < 0) return;
   if (g_wal.syncing.exchange(true)) return;   // a sync is already running
   if (g_wal.dirty.exchange(false)) {
-    if (fdatasync(g_wal.fd) != 0) wal_die("fdatasync");
+    timed_fdatasync();
   }
   g_wal.syncing = false;
 }
@@ -287,3 +317,16 @@ void wal_fsync_if_dirty() {
 bool wal_dirty() { return g_wal.dirty.load(); }
 uint64_t wal_last_index() { return g_wal.next_index - 1; }
 WalFsync wal_mode() { return g_wal.mode; }
+
+WalStats wal_stats() {
+  WalStats s;
+  s.records_appended = g_wal.records_appended;
+  s.bytes_written = g_wal.bytes_written;
+  s.file_bytes = g_wal.file_bytes;
+  s.fsyncs = g_wal.fsyncs.load(std::memory_order_relaxed);
+  s.recovered_records = g_wal.recovered_records;
+  s.torn_tail_recovered = g_wal.torn_tail_recovered;
+  return s;
+}
+
+const Histogram &wal_fsync_histogram() { return g_fsync_hist; }

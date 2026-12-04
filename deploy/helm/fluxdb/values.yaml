@@ -1,0 +1,85 @@
+# Flux DB Helm chart values.
+
+# M1 ships a SINGLE node. Replication (Raft) arrives in a later milestone, so the
+# chart refuses replicaCount > 1 rather than quietly creating N unrelated databases.
+replicaCount: 1
+
+image:
+  repository: fluxdb
+  tag: ""                 # defaults to the chart's appVersion
+  pullPolicy: IfNotPresent
+
+server:
+  port: 1234              # Flux protocol
+  metricsPort: 9100       # /metrics, /healthz, /readyz
+  fsync: everysec         # always | everysec | no   (see README: durability)
+
+persistence:
+  enabled: true           # false = emptyDir: data is LOST when the pod is rescheduled
+  size: 1Gi
+  storageClass: ""        # "" = cluster default
+  accessModes: [ReadWriteOnce]
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    memory: 512Mi         # the dataset lives in RAM: size this to your data
+
+# Startup can take a while on a large log (it is replayed before listening).
+# startupProbe allows failureThreshold * periodSeconds = 5 minutes by default.
+probes:
+  startup:
+    periodSeconds: 5
+    failureThreshold: 60
+  liveness:
+    periodSeconds: 10
+    timeoutSeconds: 2
+    failureThreshold: 3
+  readiness:
+    periodSeconds: 5
+    timeoutSeconds: 2
+    failureThreshold: 2
+
+terminationGracePeriodSeconds: 30
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
+
+containerSecurityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: [ALL]
+
+podAnnotations: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+metrics:
+  # classic annotation-based discovery (harmless if you do not use it)
+  scrapeAnnotations: true
+  serviceMonitor:         # needs the Prometheus Operator CRDs (kube-prometheus-stack)
+    enabled: false
+    interval: 15s
+    labels: {}            # e.g. {release: kube-prometheus-stack}
+  prometheusRule:         # alerting rules; needs the Prometheus Operator CRDs
+    enabled: false
+    labels: {}            # e.g. {release: kube-prometheus-stack}
+    runbookBaseUrl: "https://github.com/ovenpickled/flux-db/blob/main/docs/runbook.md"
+
+grafanaDashboard:         # ConfigMap picked up by the Grafana dashboard sidecar
+  enabled: false
+  labels:
+    grafana_dashboard: "1"
+
+podDisruptionBudget:
+  enabled: false          # a PDB on a single replica would block every node drain
+  maxUnavailable: 1

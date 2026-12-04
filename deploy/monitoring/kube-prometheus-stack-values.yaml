@@ -1,0 +1,39 @@
+# Values for a LOCAL kind cluster. Not for production (fixed Grafana password, no persistence).
+#
+#   helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
+#   helm install kps prometheus-community/kube-prometheus-stack -n monitoring --create-namespace \
+#        -f deploy/monitoring/kube-prometheus-stack-values.yaml
+#
+# Reviewed against chart 94.4.1 (the keys below exist in its values.yaml).
+
+# Predictable names: Service "kps-prometheus", "kps-grafana".
+fullnameOverride: kps
+
+prometheus:
+  prometheusSpec:
+    # By default Prometheus only picks up ServiceMonitors / PrometheusRules that
+    # carry its own `release: kps` label. Select everything instead, so Flux DB's
+    # monitors and rules are found without extra labels.
+    serviceMonitorSelectorNilUsesHelmValues: false
+    ruleSelectorNilUsesHelmValues: false
+    scrapeInterval: 15s
+    retention: 6h
+    resources:
+      requests: {cpu: 100m, memory: 400Mi}
+
+grafana:
+  adminPassword: admin            # local only
+  # the sidecar already watches ALL namespaces for ConfigMaps labelled grafana_dashboard: "1"
+
+# --- keep it small and quiet on kind ---------------------------------------
+alertmanager:
+  enabled: false                  # alerts are visible on the Prometheus "Alerts" page
+defaultRules:
+  create: false                   # we only want Flux DB's alerts on screen
+nodeExporter:
+  enabled: false                  # node-exporter is flaky inside kind nodes
+# control-plane components are not scrapable in kind and would just show as down
+kubeProxy: {enabled: false}
+kubeEtcd: {enabled: false}
+kubeScheduler: {enabled: false}
+kubeControllerManager: {enabled: false}

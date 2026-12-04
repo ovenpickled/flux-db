@@ -1,0 +1,20 @@
+Flux DB {{ .Chart.AppVersion }} installed as {{ include "fluxdb.fullname" . }}.
+
+Connect from inside the cluster:   {{ include "fluxdb.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.server.port }}
+
+Try it:
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "fluxdb.fullname" . }} {{ .Values.server.port }}:{{ .Values.server.port }}
+  FLUX_PORT={{ .Values.server.port }} ./client set hello world
+
+Metrics:
+  kubectl -n {{ .Release.Namespace }} port-forward pod/{{ include "fluxdb.fullname" . }}-0 {{ .Values.server.metricsPort }}:{{ .Values.server.metricsPort }}
+  curl localhost:{{ .Values.server.metricsPort }}/metrics
+
+{{- if not .Values.persistence.enabled }}
+
+WARNING: persistence is disabled (emptyDir). Data is lost when the pod is rescheduled.
+{{- end }}
+{{- if eq .Values.server.fsync "no" }}
+
+WARNING: --fsync no. A node crash or power loss can lose recent writes.
+{{- end }}

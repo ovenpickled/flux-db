@@ -106,6 +106,7 @@ Once the server is running on port 1234, use the client to connect:
 | Flag | Env | Default | |
 |------|-----|---------|-|
 | `--port N` | `FLUX_PORT` | `1234` | listen port |
+| `--metrics-port N` | `FLUX_METRICS_PORT` | `9100` | plain-HTTP `/metrics`, `/healthz`, `/readyz` (`0` disables) |
 | `--data-dir DIR` | `FLUX_DATA_DIR` | `.` | directory for `wal.log` (created if missing) |
 | `--fsync always\|everysec\|no` | `FLUX_FSYNC` | `everysec` | WAL durability |
 
@@ -139,6 +140,7 @@ ovenpickled-flux-db/
 ├── server.cpp
 ├── client.cpp
 ├── wal.cpp
+├── metrics.cpp
 ├── avl.cpp
 ├── hashtable.cpp
 ├── heap.cpp
@@ -153,7 +155,9 @@ ovenpickled-flux-db/
 
 **`include/`** - headers for all modules. `list.h` and `common.h` are header-only.
 
-**`tests/`** - four C++ unit test binaries (`test_avl`, `test_heap`, `test_offset`, `test_wal`) and Python integration tests that each spawn their own server: `test_cmds.py` (command transcript) and `test_persistence.py` (kill -9 recovery, torn/corrupt log handling, TTL and expiry replay, group commit). Run everything with `make test`.
+**`deploy/`** - Helm chart (StatefulSet, probes, ServiceMonitor, alert rules, Grafana dashboard) and a chart validator; see [`deploy/README.md`](deploy/README.md). **`docs/runbook.md`** - alerts and operating procedures.
+
+**`tests/`** - five C++ unit test binaries (`test_avl`, `test_heap`, `test_offset`, `test_wal`, `test_metrics`) and Python integration tests that each spawn their own server: `test_cmds.py` (command transcript) and `test_persistence.py` (kill -9 recovery, torn/corrupt log handling, TTL and expiry replay, group commit), and `test_metrics.py` (metrics/health endpoints, SIGTERM shutdown, disconnect-mid-response regression). Run everything with `make test`.
 
 ---
 
