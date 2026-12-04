@@ -1,0 +1,86 @@
+{{- if .Values.metrics.prometheusRule.enabled }}
+{{- $job := printf "%s-headless" (include "fluxdb.fullname" .) }}
+{{- $ns := .Release.Namespace }}
+{{- $pvc := printf "data-%s-.*" (include "fluxdb.fullname" .) }}
+{{- $rb := .Values.metrics.prometheusRule.runbookBaseUrl }}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "fluxdb.fullname" . }}
+  labels:
+    {{- include "fluxdb.labels" . | nindent 4 }}
+    {{- with .Values.metrics.prometheusRule.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    - name: fluxdb.rules
+      rules:
+        - alert: FluxDBDown
+          expr: up{job="{{ $job }}", namespace="{{ $ns }}"} == 0
+          for: 2m
+          labels: {severity: critical}
+          annotations:
+            summary: 'Flux DB pod is not being scraped'
+            description: 'Prometheus cannot scrape {{`{{ $labels.pod }}`}} for 2 minutes.'
+            runbook_url: {{ $rb }}#fluxdbdown
+        - alert: FluxDBTargetMissing
+          expr: absent(up{job="{{ $job }}", namespace="{{ $ns }}"})
+          for: 5m
+          labels: {severity: critical}
+          annotations:
+            summary: 'No Flux DB targets exist'
+            description: 'Prometheus has no scrape target for Flux DB in namespace {{ $ns }}.'
+            runbook_url: {{ $rb }}#fluxdbtargetmissing
+        - alert: FluxDBNotReady
+          expr: fluxdb_ready{job="{{ $job }}", namespace="{{ $ns }}"} == 0
+          for: 2m
+          labels: {severity: warning}
+          annotations:
+            summary: 'Flux DB is not ready'
+            description: '{{`{{ $labels.pod }}`}} reports fluxdb_ready=0 (the server is shutting down).'
+            runbook_url: {{ $rb }}#fluxdbnotready
+        - alert: FluxDBCrashLooping
+          expr: changes(process_start_time_seconds{job="{{ $job }}", namespace="{{ $ns }}"}[15m]) >= 3
+          labels: {severity: critical}
+          annotations:
+            summary: 'Flux DB is restarting repeatedly'
+            description: '{{`{{ $labels.pod }}`}} restarted {{`{{ $value }}`}} times in 15 minutes.'
+            runbook_url: {{ $rb }}#fluxdbcrashlooping
+        - alert: FluxDBWalFsyncSlow
+          expr: |
+            histogram_quantile(0.99,
+              sum by (le, pod) (rate(fluxdb_wal_fsync_duration_seconds_bucket{job="{{ $job }}", namespace="{{ $ns }}"}[5m]))
+            ) > 0.1
+          for: 10m
+          labels: {severity: warning}
+          annotations:
+            summary: 'WAL fsync p99 above 100ms'
+            description: 'Disk latency on {{`{{ $labels.pod }}`}} is high; with --fsync always this directly slows every write.'
+            runbook_url: {{ $rb }}#fluxdbwalfsyncslow
+        - alert: FluxDBCommandErrorRateHigh
+          expr: |
+            (
+              sum by (pod) (rate(fluxdb_command_errors_total{job="{{ $job }}", namespace="{{ $ns }}"}[5m]))
+              /
+              sum by (pod) (rate(fluxdb_commands_total{job="{{ $job }}", namespace="{{ $ns }}"}[5m]))
+            ) > 0.05
+            and
+            sum by (pod) (rate(fluxdb_commands_total{job="{{ $job }}", namespace="{{ $ns }}"}[5m])) > 1
+          for: 10m
+          labels: {severity: warning}
+          annotations:
+            summary: 'Over 5% of commands are failing'
+            description: '{{`{{ $labels.pod }}`}}: {{`{{ $value | humanizePercentage }}`}} of commands return errors.'
+            runbook_url: {{ $rb }}#fluxdbcommanderrorratehigh
+        - alert: FluxDBDiskFillingUp
+          expr: |
+            kubelet_volume_stats_available_bytes{namespace="{{ $ns }}", persistentvolumeclaim=~"{{ $pvc }}"}
+              / kubelet_volume_stats_capacity_bytes{namespace="{{ $ns }}", persistentvolumeclaim=~"{{ $pvc }}"} < 0.15
+          for: 10m
+          labels: {severity: warning}
+          annotations:
+            summary: 'Flux DB data volume is over 85% full'
+            description: 'The WAL is never compacted yet, so it only grows. PVC {{`{{ $labels.persistentvolumeclaim }}`}}.'
+            runbook_url: {{ $rb }}#fluxdbdiskfillingup
+{{- end }}

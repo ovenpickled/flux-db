@@ -1,0 +1,6 @@
+apiVersion: v2
+name: fluxdb
+description: Flux DB - an in-memory key-value store with a write-ahead log
+type: application
+version: 0.1.0
+appVersion: "dev"

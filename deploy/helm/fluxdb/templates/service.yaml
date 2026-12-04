@@ -1,0 +1,41 @@
+# Client-facing Service (Flux protocol only; metrics are not exposed here).
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "fluxdb.fullname" . }}
+  labels:
+    {{- include "fluxdb.labels" . | nindent 4 }}
+    app.kubernetes.io/component: client
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "fluxdb.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: client
+      port: {{ .Values.server.port }}
+      targetPort: client
+---
+# Headless Service: stable per-pod DNS names (fluxdb-0.fluxdb-headless...) and the
+# target Prometheus scrapes, one endpoint per pod.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "fluxdb.fullname" . }}-headless
+  labels:
+    {{- include "fluxdb.labels" . | nindent 4 }}
+    app.kubernetes.io/component: headless
+spec:
+  clusterIP: None
+  # Publish pods that are not Ready too. Prometheus must keep a target for a pod
+  # whose readiness is failing, or `up == 0` (and the FluxDBDown alert) could never
+  # fire for it. Clients use the Service above, which still honours readiness.
+  publishNotReadyAddresses: true
+  selector:
+    {{- include "fluxdb.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: client
+      port: {{ .Values.server.port }}
+      targetPort: client
+    - name: metrics
+      port: {{ .Values.server.metricsPort }}
+      targetPort: metrics

@@ -26,6 +26,8 @@
 #include <string>
 #include <vector>
 
+#include "metrics.h"
+
 enum WalFsync {
   WAL_FSYNC_NO = 0,        // never fsync (OS decides)
   WAL_FSYNC_EVERYSEC = 1,  // fsync from a background thread, ~once a second
@@ -83,6 +85,18 @@ bool wal_dirty();
 
 uint64_t wal_last_index();
 WalFsync wal_mode();
+
+// Counters for the metrics endpoint. Safe to call from the main thread.
+struct WalStats {
+  uint64_t records_appended = 0;     // since process start
+  uint64_t bytes_written = 0;        // since process start
+  uint64_t file_bytes = 0;           // current size of the log file
+  uint64_t fsyncs = 0;               // since process start
+  uint64_t recovered_records = 0;    // replayed at startup
+  bool torn_tail_recovered = false;  // a torn final record was dropped at startup
+};
+WalStats wal_stats();
+const Histogram &wal_fsync_histogram();
 
 // CRC-32 (IEEE 802.3, same as zlib's crc32), exposed for tests.
 uint32_t wal_crc32(const uint8_t *data, size_t len);
