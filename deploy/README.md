@@ -6,8 +6,6 @@ Raft milestone; the chart refuses `replicaCount > 1` until then.)
 
 ## Try it locally with kind
 
-> These commands have not been run in CI yet (see the note in `docs/runbook.md`).
-
 ```bash
 make docker                                   # builds fluxdb:dev
 kind create cluster --name flux
