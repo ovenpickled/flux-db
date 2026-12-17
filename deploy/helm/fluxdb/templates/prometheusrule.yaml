@@ -83,4 +83,59 @@ spec:
             summary: 'Flux DB data volume is over 85% full'
             description: 'The WAL is never compacted yet, so it only grows. PVC {{`{{ $labels.persistentvolumeclaim }}`}}.'
             runbook_url: {{ $rb }}#fluxdbdiskfillingup
+{{- if .Values.replication.enabled }}
+    - name: fluxdb.replication.rules
+      rules:
+        - alert: FluxDBNoLeader
+          expr: (sum(fluxdb_repl_is_leader{job="{{ $job }}", namespace="{{ $ns }}"}) or vector(0)) == 0
+          for: 2m
+          labels: {severity: critical}
+          annotations:
+            summary: 'Flux DB has no leader: writes are failing'
+            description: No pod reports being the leader. Followers still serve (stale) reads.
+            runbook_url: {{ $rb }}#fluxdbnoleader
+        - alert: FluxDBMultipleLeaders
+          expr: sum(fluxdb_repl_is_leader{job="{{ $job }}", namespace="{{ $ns }}"}) > 1
+          for: 1m
+          labels: {severity: critical}
+          annotations:
+            summary: 'More than one Flux DB pod is a leader (split brain)'
+            description: Two leaders accept writes independently; their logs will diverge. Usually a promotion without demoting the old leader.
+            runbook_url: {{ $rb }}#fluxdbmultipleleaders
+        - alert: FluxDBReplicaLinkDown
+          expr: |
+            fluxdb_repl_link_up{job="{{ $job }}", namespace="{{ $ns }}"} == 0
+              and on (namespace, pod) fluxdb_repl_is_leader{job="{{ $job }}", namespace="{{ $ns }}"} == 0
+          for: 2m
+          labels: {severity: warning}
+          annotations:
+            summary: Flux DB follower is not streaming from the leader
+            description: '{{`{{ $labels.pod }}`}} has had no replication link for 2 minutes; its data is going stale.'
+            runbook_url: {{ $rb }}#fluxdbreplicalinkdown
+        - alert: FluxDBReplicaLagging
+          expr: fluxdb_repl_lag_records{job="{{ $job }}", namespace="{{ $ns }}"} > {{ .Values.replication.alerts.lagRecords }}
+          for: 5m
+          labels: {severity: warning}
+          annotations:
+            summary: Flux DB follower is far behind the leader
+            description: '{{`{{ $labels.pod }}`}} is {{`{{ $value }}`}} records behind.'
+            runbook_url: {{ $rb }}#fluxdbreplicalagging
+        - alert: FluxDBReplicationApplyErrors
+          expr: increase(fluxdb_repl_apply_errors_total{job="{{ $job }}", namespace="{{ $ns }}"}[10m]) > 0
+          labels: {severity: critical}
+          annotations:
+            summary: A Flux DB follower failed to apply a replicated command
+            description: '{{`{{ $labels.pod }}`}} has diverged from the leader and has stopped replicating.'
+            runbook_url: {{ $rb }}#fluxdbreplicationapplyerrors
+        - alert: FluxDBFollowersMissing
+          expr: |
+            fluxdb_repl_followers_connected{job="{{ $job }}", namespace="{{ $ns }}"} < {{ sub (int .Values.replicaCount) 1 }}
+              and on (namespace, pod) fluxdb_repl_is_leader{job="{{ $job }}", namespace="{{ $ns }}"} == 1
+          for: 5m
+          labels: {severity: warning}
+          annotations:
+            summary: The Flux DB leader has fewer followers than expected
+            description: '{{`{{ $labels.pod }}`}} has {{`{{ $value }}`}} follower(s) attached; expected {{ sub (int .Values.replicaCount) 1 }}.'
+            runbook_url: {{ $rb }}#fluxdbfollowersmissing
+{{- end }}
 {{- end }}

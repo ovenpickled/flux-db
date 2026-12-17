@@ -8,8 +8,9 @@ metadata:
 spec:
   serviceName: {{ include "fluxdb.fullname" . }}-headless
   replicas: {{ .Values.replicaCount }}
-  # Parallel: pods start together, so a future Raft quorum can form without
-  # waiting for pod-0 to become Ready first.
+  # Parallel: pods start together; followers must not wait for the leader pod to be Ready
+  # (they retry the connection themselves). Rolling updates still go highest ordinal
+  # first, so followers are restarted before pod-0.
   podManagementPolicy: Parallel
   selector:
     matchLabels:
@@ -37,6 +38,19 @@ spec:
         - name: fluxdb
           image: {{ include "fluxdb.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- if .Values.replication.enabled }}
+          # Role comes from the pod ordinal. `exec` makes the server PID 1 so it receives
+          # SIGTERM directly and can flush its log on shutdown.
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              ordinal="${HOSTNAME##*-}"
+              set -- /app/server --port {{ .Values.server.port }} --metrics-port {{ .Values.server.metricsPort }} --data-dir /data --fsync {{ .Values.server.fsync }} --node-id "$HOSTNAME"
+              if [ "$ordinal" != "{{ .Values.replication.leaderOrdinal }}" ]; then
+                set -- "$@" --replicaof "{{ include "fluxdb.fullname" . }}-{{ .Values.replication.leaderOrdinal }}.{{ include "fluxdb.fullname" . }}-headless.{{ .Release.Namespace }}.svc:{{ .Values.server.port }}"
+              fi
+              exec "$@"
+          {{- else }}
           command: ["/app/server"]
           args:
             - --port
@@ -47,6 +61,7 @@ spec:
             - /data
             - --fsync
             - {{ .Values.server.fsync | quote }}
+          {{- end }}
           ports:
             - name: client
               containerPort: {{ .Values.server.port }}

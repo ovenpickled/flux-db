@@ -235,6 +235,211 @@ static void test_everysec_dirty_flag() {
   wal_close();
 }
 
+
+// ---- replication support ---------------------------------------------------
+
+static void fill(int n) {
+  for (int i = 1; i <= n; ++i) {
+    wal_append({"set", "key" + std::to_string(i), "val" + std::to_string(i)});
+  }
+  wal_sync_point();
+}
+
+static std::vector<uint64_t> read_indexes(WalCursor &cur, size_t max_bytes) {
+  std::vector<uint64_t> got;
+  for (;;) {
+    std::string raw;
+    uint64_t last = 0;
+    if (wal_cursor_read(cur, max_bytes, raw, &last) == 0) break;
+    size_t pos = 0;
+    while (pos < raw.size()) {
+      WalRecord r;
+      size_t used = 0;
+      assert(wal_parse_record((const uint8_t *)raw.data() + pos, raw.size() - pos, r, &used) == 1);
+      got.push_back(r.index);
+      pos += used;
+    }
+    assert(got.back() == last);
+  }
+  return got;
+}
+
+static void test_cursor_positions_across_sparse_index() {
+  std::string path = new_path();
+  wal_open(path.c_str(), WAL_FSYNC_NO, nullptr);
+  fill(400);                                   // spans several sparse-index entries
+  for (uint64_t from : {1, 2, 127, 128, 129, 130, 255, 256, 257, 258, 399, 400}) {
+    WalCursor cur;
+    assert(wal_cursor_open(from, cur));
+    assert(cur.next_index == from);
+    std::vector<uint64_t> got = read_indexes(cur, 1 << 20);
+    assert(got.size() == 401 - from);
+    for (size_t i = 0; i < got.size(); ++i) assert(got[i] == from + i);
+  }
+  WalCursor cur;
+  assert(wal_cursor_open(401, cur));           // "next record": positioned at EOF
+  assert(read_indexes(cur, 1 << 20).empty());
+  assert(!wal_cursor_open(0, cur));
+  assert(!wal_cursor_open(402, cur));
+  wal_close();
+
+  // the sparse index must be rebuilt from the file on reopen
+  wal_open(path.c_str(), WAL_FSYNC_NO, nullptr);
+  assert(wal_cursor_open(300, cur));
+  assert(read_indexes(cur, 1 << 20).size() == 101);
+  wal_close();
+}
+
+static void test_cursor_only_sees_written_records() {
+  std::string path = new_path();
+  wal_open(path.c_str(), WAL_FSYNC_NO, nullptr);
+  wal_append({"set", "a", "1"});
+  wal_append({"set", "b", "2"});
+  WalCursor cur;
+  assert(wal_cursor_open(1, cur));
+  assert(read_indexes(cur, 1 << 20).empty());  // still only in the buffer
+  assert(!wal_cursor_open(3, cur));            // index 3 is beyond "written + 1"
+  wal_sync_point();
+  assert(read_indexes(cur, 1 << 20).size() == 2);
+  wal_close();
+}
+
+static void test_cursor_batching_respects_max_bytes() {
+  std::string path = new_path();
+  wal_open(path.c_str(), WAL_FSYNC_NO, nullptr);
+  fill(10);
+  WalCursor cur;
+  assert(wal_cursor_open(1, cur));
+  std::string raw;
+  uint64_t last = 0;
+  assert(wal_cursor_read(cur, 1, raw, &last) > 0);   // tiny budget: still one whole record
+  assert(last == 1 && cur.next_index == 2);
+  raw.clear();
+  wal_cursor_read(cur, 1 << 20, raw, &last);          // the rest
+  assert(last == 10 && cur.next_index == 11);
+  wal_close();
+}
+
+static void test_crc_at_and_last_crc() {
+  std::string path = new_path();
+  wal_open(path.c_str(), WAL_FSYNC_NO, nullptr);
+  assert(wal_last_crc() == 0);
+  fill(200);
+  std::vector<uint32_t> crcs;
+  wal_close();
+  wal_scan(path.c_str(), [&](const WalRecord &r) { crcs.push_back(r.crc); });
+  wal_open(path.c_str(), WAL_FSYNC_NO, nullptr);
+  assert(wal_last_crc() == crcs.back());              // restored on reopen
+  for (uint64_t i : {1, 2, 128, 129, 200}) {
+    uint32_t c = 0;
+    assert(wal_crc_at(i, &c) && c == crcs[i - 1]);
+  }
+  uint32_t c = 0;
+  assert(!wal_crc_at(0, &c) && !wal_crc_at(201, &c));
+  wal_append({"set", "x", "y"});
+  uint32_t before = wal_last_crc();
+  assert(before != crcs.back());                      // tracked on append
+  wal_close();
+}
+
+static void test_parse_record_edge_cases() {
+  std::string path = new_path();
+  wal_open(path.c_str(), WAL_FSYNC_NO, nullptr);
+  fill(1);
+  WalCursor cur;
+  assert(wal_cursor_open(1, cur));
+  std::string raw;
+  wal_cursor_read(cur, 1 << 20, raw, nullptr);
+  wal_close();
+  const uint8_t *p = (const uint8_t *)raw.data();
+  WalRecord r;
+  size_t used = 0;
+  assert(wal_parse_record(p, raw.size(), r, &used) == 1 && used == raw.size());
+  assert(r.cmd == (Cmd{"set", "key1", "val1"}));
+  for (size_t cut = 0; cut < raw.size(); ++cut) {      // every truncation: "need more"
+    assert(wal_parse_record(p, cut, r, &used) == 0);
+  }
+  std::string bad = raw;
+  bad.back() ^= 0x01;                                   // flip a payload bit
+  assert(wal_parse_record((const uint8_t *)bad.data(), bad.size(), r, &used) == -1);
+  std::string huge = raw;
+  uint32_t big = 0xFFFFFFF0u;
+  memcpy(&huge[0], &big, 4);                            // absurd length
+  assert(wal_parse_record((const uint8_t *)huge.data(), huge.size(), r, &used) == -1);
+}
+
+// The core replication property: a follower that appends the leader's raw
+// records ends up with a byte-identical log.
+static void test_append_raw_gives_byte_identical_logs() {
+  std::string lpath = new_path(), fpath = new_path();
+  wal_open(lpath.c_str(), WAL_FSYNC_NO, nullptr);
+  fill(300);
+  WalCursor cur;
+  assert(wal_cursor_open(1, cur));
+  std::string stream;
+  wal_cursor_read(cur, 1 << 24, stream, nullptr);
+  wal_close();
+
+  wal_open(fpath.c_str(), WAL_FSYNC_NO, nullptr);
+  size_t pos = 0;
+  while (pos < stream.size()) {
+    WalRecord r;
+    size_t used = 0;
+    assert(wal_parse_record((const uint8_t *)stream.data() + pos, stream.size() - pos, r, &used) == 1);
+    assert(wal_append_raw((const uint8_t *)stream.data() + pos, used));
+    pos += used;
+  }
+  wal_sync_point();
+  assert(wal_last_index() == 300);
+  wal_close();
+  assert(slurp(lpath) == slurp(fpath));
+
+  // and it keeps working as a normal log afterwards
+  wal_open(fpath.c_str(), WAL_FSYNC_NO, nullptr);
+  assert(wal_append({"set", "after", "x"}) == 301);
+  wal_sync_point();
+  wal_close();
+  assert(replay_all(fpath).size() == 301);
+}
+
+static void test_append_raw_rejects_bad_input() {
+  std::string path = new_path();
+  wal_open(path.c_str(), WAL_FSYNC_NO, nullptr);
+  fill(3);
+  WalCursor cur;
+  assert(wal_cursor_open(2, cur));
+  std::string rec2;                                     // raw record with index 2
+  uint64_t last = 0;
+  wal_cursor_read(cur, 1, rec2, &last);
+  assert(last == 2);
+  // index 2 is not the next index (4): rejected, nothing changes
+  assert(!wal_append_raw((const uint8_t *)rec2.data(), rec2.size()));
+  assert(wal_last_index() == 3);
+  // corrupt bytes and trailing garbage are rejected too
+  assert(wal_cursor_open(3, cur));
+  std::string rec3;
+  wal_cursor_read(cur, 1, rec3, &last);
+  std::string bad = rec3; bad.back() ^= 1;
+  assert(!wal_append_raw((const uint8_t *)bad.data(), bad.size()));
+  std::string extra = rec3 + "x";
+  assert(!wal_append_raw((const uint8_t *)extra.data(), extra.size()));
+  assert(wal_last_index() == 3);
+  wal_close();
+}
+
+static void test_suppress_append() {
+  std::string path = new_path();
+  wal_open(path.c_str(), WAL_FSYNC_NO, nullptr);
+  wal_suppress_append(true);
+  assert(wal_append({"set", "no", "log"}) == 0);
+  wal_suppress_append(false);
+  assert(wal_append({"set", "yes", "log"}) == 1);     // index space has no hole
+  wal_sync_point();
+  wal_close();
+  std::vector<Cmd> got = replay_all(path);
+  assert(got.size() == 1 && got[0][1] == "yes");
+}
+
 int main() {
   char tmpl[] = "/tmp/fluxwal.XXXXXX";
   assert(mkdtemp(tmpl));
@@ -251,6 +456,14 @@ int main() {
   test_missing_and_empty_file();
   test_group_commit_batches();
   test_everysec_dirty_flag();
+  test_cursor_positions_across_sparse_index();
+  test_cursor_only_sees_written_records();
+  test_cursor_batching_respects_max_bytes();
+  test_crc_at_and_last_crc();
+  test_parse_record_edge_cases();
+  test_append_raw_gives_byte_identical_logs();
+  test_append_raw_rejects_bad_input();
+  test_suppress_append();
 
   std::string cmd = "rm -rf " + g_dir;
   if (system(cmd.c_str()) != 0) {}

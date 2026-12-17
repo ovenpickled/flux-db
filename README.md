@@ -108,11 +108,49 @@ Once the server is running on port 1234, use the client to connect:
 | `--port N` | `FLUX_PORT` | `1234` | listen port |
 | `--metrics-port N` | `FLUX_METRICS_PORT` | `9100` | plain-HTTP `/metrics`, `/healthz`, `/readyz` (`0` disables) |
 | `--data-dir DIR` | `FLUX_DATA_DIR` | `.` | directory for `wal.log` (created if missing) |
+| `--replicaof HOST:PORT` | `FLUX_REPLICAOF` | *(none)* | start as a read-only follower of that leader |
+| `--node-id NAME` | `FLUX_NODE_ID` | hostname | name this node reports to its leader (metric label) |
 | `--fsync always\|everysec\|no` | `FLUX_FSYNC` | `everysec` | WAL durability |
 
 The client reads `FLUX_HOST` / `FLUX_PORT` (default `127.0.0.1:1234`).
 
 > **Upgrading:** the old text `aof.log` is not read. The server refuses to start on a file that isn't a Flux WAL rather than misparse it.
+
+## Replication
+
+Flux DB supports **asynchronous leader-follower replication**. Start a follower with
+`--replicaof HOST:PORT`; it streams the leader's write-ahead log and keeps its own copy.
+
+```bash
+./server --port 1234 --data-dir /tmp/leader
+./server --port 1235 --data-dir /tmp/f1 --metrics-port 9101 --replicaof 127.0.0.1:1234
+FLUX_PORT=1235 ./client set a b      # (err) 5 not the leader; writes go to 127.0.0.1:1234
+```
+
+- **How it works.** The leader sends its log bytes as-is; the follower applies each record and
+  stores the same bytes, so the two WAL files are byte-identical up to the follower's last index.
+  A follower resumes from its own last index after a restart, and a brand-new follower replays
+  the whole log. Records are CRC-checked again on arrival.
+- **Handshake safety.** A follower sends its next index *and the CRC of its last record*. The
+  leader refuses it if the follower is ahead of the leader or holds a different record at that
+  index (logs have diverged), instead of silently "catching up" into corrupted data.
+- **Roles at runtime.** `role` reports `[role, leader, last_index, followers|link_up, last_error]`.
+  `replicaof no one` promotes a node to leader; `replicaof HOST PORT` makes it follow another.
+- **Reads and writes.** Followers serve reads (which may be stale) and reject every write with
+  error code 5 naming the leader. Only the leader expires keys; it logs a `del`, which the
+  followers then apply.
+- **Metrics.** `fluxdb_repl_*`: link state, applied index, lag in records (per follower on the
+  leader), bytes streamed, apply errors, link resets.
+
+**What this does *not* give you** (that is what the Raft milestone is for):
+
+- It is *asynchronous*: a write is acknowledged before any follower has it, so **if the leader
+  dies, acknowledged writes that had not yet reached a follower are lost**.
+- There is **no automatic failover**; promotion is a manual `replicaof no one`. A promoted
+  follower may have missed writes the old leader acknowledged, and the old leader's extra
+  records make it *diverge*, which the handshake detects and refuses (wipe it to re-sync).
+- A follower that fails to apply a record stops replicating (and says so) rather than drifting.
+- The log is never compacted yet, so a new follower replays the full history.
 
 ## Benchmarks
 

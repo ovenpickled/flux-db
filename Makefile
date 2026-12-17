@@ -58,6 +58,7 @@ test: server client test_avl test_offset test_heap test_wal test_metrics
 	python3 tests/test_cmds.py
 	python3 tests/test_persistence.py
 	python3 tests/test_metrics.py
+	python3 tests/test_replication.py
 
 # Benchmark
 benchmark: $(BENCHMARK_SRC)
