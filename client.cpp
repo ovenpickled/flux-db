@@ -20,7 +20,7 @@ static void msg(const char *msg){
 static void die(const char *msg) {
 	int err = errno;
 	fprintf(stderr, "[%d] %s\n", err, msg);
-	abort();
+	exit(1);
 }
 
 static int32_t read_full(int fd, char *buf, size_t n) {

@@ -1,13 +1,18 @@
 # Flux DB runbook
 
-> **Status of this document.** The alert expressions, dashboard queries and chart
-> rendering have been validated (Prometheus evaluated them against a live server;
-> manifests are schema-checked). The `kubectl` procedures below have **not yet been
-> exercised on a live cluster**; the kind-based CI job that does so is a later
-> milestone. Treat them as a starting point and fix what you find.
+> **Status of this document.** Alert expressions, dashboard queries and chart rendering are
+> validated (Prometheus evaluated them against live servers; manifests are schema-checked).
+> **Exercised on a live kind cluster:** install and upgrade, probes, non-root volume access,
+> data surviving pod deletion, graceful SIGTERM, log backup (`cat wal.log`), a leader plus two
+> followers, a leader pod restart (followers reconnect), and a manual switchover
+> (`replicaof no one`, then `helm upgrade --set replication.leaderOrdinal=1`, with no writes in
+> between). **Not yet exercised:** restoring a backup, wiping a diverged follower's volume,
+> resizing a PVC, rolling upgrades under write load, and an alert reaching *Firing* (as opposed
+> to *Pending*). Treat those procedures as a starting point and fix what you find.
 
-**Current scope:** one node (StatefulSet, 1 replica, 1 PVC). There is no replication
-yet, so *a node outage is a service outage*. This runbook grows with each milestone.
+**Current scope:** a single node, or a leader with asynchronous followers
+(`replication.enabled`). A single node's outage is a service outage; with followers, reads
+survive a leader outage but writes do not until you fail over by hand. This runbook grows with each milestone.
 
 ## Quick reference
 
@@ -162,12 +167,12 @@ Compare `last_index` on the leader and a follower, or watch `fluxdb_repl_lag_rec
 diverged; wipe it before making it a follower.
 
 **Failover on Kubernetes** (manual; the leader Service is pinned to one pod and nothing promotes automatically).
-> Untested on a live cluster so far, like the other `kubectl` procedures in this document.
+> Steps 1-3 have been run on a kind cluster (without writes in flight). Step 4, wiping a diverged old leader, has not.
 1. Find the most up-to-date follower: `kubectl exec <pod> -- sh -c 'FLUX_PORT=1234 /app/client role'` on each;
    take the highest `last_index`.
 2. Promote it right away: `kubectl exec <release>-fluxdb-1 -- sh -c 'FLUX_PORT=1234 /app/client replicaof no one'`.
 3. Make it permanent, otherwise a restart would put it back under the old leader:
-   `helm upgrade <release> deploy/helm/fluxdb --reuse-values --set replication.leaderOrdinal=1`.
+   `helm upgrade <release> deploy/helm/fluxdb --reset-then-reuse-values --set replication.leaderOrdinal=1`.
    This repoints the main Service immediately and rolls the pods (highest ordinal first), each restarting with its new role.
 4. If the old leader returns holding records the new one lacks, it will report `logs diverged` and refuse to follow.
    Wipe it: `kubectl delete pvc data-<release>-fluxdb-0 --wait=false && kubectl delete pod <release>-fluxdb-0`

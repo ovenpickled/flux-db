@@ -113,7 +113,7 @@
       "id": 2,
       "type": "stat",
       "title": "Keys",
-      "description": "",
+      "description": "Keys per node. Every node holds the whole dataset, so this is not summed across replicas.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -130,7 +130,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(fluxdb_keys{pod=~\"$pod\"})",
+          "expr": "max(fluxdb_keys{pod=~\"$pod\"})",
           "legendFormat": "",
           "refId": "A"
         }
@@ -221,7 +221,7 @@
       "id": 4,
       "type": "stat",
       "title": "WAL size",
-      "description": "The WAL is not compacted yet (planned with snapshots), so this only grows.",
+      "description": "Log size on the largest node (each node keeps its own full copy, so it is not summed). Not compacted yet, so it only grows.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -238,7 +238,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(fluxdb_wal_size_bytes{pod=~\"$pod\"})",
+          "expr": "max(fluxdb_wal_size_bytes{pod=~\"$pod\"})",
           "legendFormat": "",
           "refId": "A"
         }
@@ -785,7 +785,7 @@
     {
       "id": 14,
       "type": "timeseries",
-      "title": "CPU and memory",
+      "title": "CPU by pod (cores)",
       "description": "",
       "datasource": {
         "type": "prometheus",
@@ -793,7 +793,7 @@
       },
       "gridPos": {
         "h": 8,
-        "w": 12,
+        "w": 6,
         "x": 12,
         "y": 28
       },
@@ -804,22 +804,13 @@
             "uid": "${datasource}"
           },
           "expr": "sum by (pod) (rate(process_cpu_seconds_total{pod=~\"$pod\"}[$__rate_interval]) and on (namespace, pod) fluxdb_build_info)",
-          "legendFormat": "{{pod}} CPU cores",
+          "legendFormat": "{{pod}}",
           "refId": "A"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "sum by (pod) (process_resident_memory_bytes{pod=~\"$pod\"} and on (namespace, pod) fluxdb_build_info)",
-          "legendFormat": "{{pod}} RSS bytes",
-          "refId": "B"
         }
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
+          "unit": "none",
           "custom": {
             "lineWidth": 1,
             "fillOpacity": 10,
@@ -1038,7 +1029,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "fluxdb_repl_lag_records{pod=~\"$pod\"} and on (namespace, pod) fluxdb_repl_is_leader == 0",
+          "expr": "max by (pod) (fluxdb_repl_lag_records{pod=~\"$pod\"} and on (namespace, pod) fluxdb_repl_is_leader == 0)",
           "legendFormat": "{{pod}} (follower view)",
           "refId": "A"
         },
@@ -1095,7 +1086,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "fluxdb_repl_applied_index{pod=~\"$pod\"}",
+          "expr": "max by (pod) (fluxdb_repl_applied_index{pod=~\"$pod\"})",
           "legendFormat": "{{pod}}",
           "refId": "A"
         }
@@ -1217,6 +1208,54 @@
       "fieldConfig": {
         "defaults": {
           "unit": "short",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 22,
+      "type": "timeseries",
+      "title": "Memory by pod (RSS)",
+      "description": "",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 18,
+        "y": 28
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (pod) (process_resident_memory_bytes{pod=~\"$pod\"} and on (namespace, pod) fluxdb_build_info)",
+          "legendFormat": "{{pod}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
           "custom": {
             "lineWidth": 1,
             "fillOpacity": 10,
