@@ -142,7 +142,7 @@ FLUX_PORT=1235 ./client set a b      # (err) 5 not the leader; writes go to 127.
 - **Metrics.** `fluxdb_repl_*`: link state, applied index, lag in records (per follower on the
   leader), bytes streamed, apply errors, link resets.
 
-**What this does *not* give you** (that is what the Raft milestone is for):
+**What this does *not* give you**:
 
 - It is *asynchronous*: a write is acknowledged before any follower has it, so **if the leader
   dies, acknowledged writes that had not yet reached a follower are lost**.
@@ -154,20 +154,49 @@ FLUX_PORT=1235 ./client set a b      # (err) 5 not the leader; writes go to 127.
 
 ## Benchmarks
 
-Benchmarked on localhost using a custom pipelined benchmark tool
-(pipeline depth 32, 50,000 requests per operation).
+Reproduce (and refresh the numbers below) with:
 
-| Operation | Throughput    | p50  | p99   |
-|-----------|--------------|------|-------|
-| SET       | 150k ops/sec | ~1µs | 84µs  |
-| GET       | 110k ops/sec | ~1µs | 195µs |
-| ZADD      | 149k ops/sec | ~1µs | 85µs  |
-| ZSCORE    | 134k ops/sec | ~1µs | 77µs  |
+```bash
+make server benchmark
+python3 tools/run_benchmarks.py --update-readme README.md     # add --cpus 2,4,6 to pin cores
+```
 
-93-99% of requests complete under 100µs.
-SET includes AOF persistence overhead (fsync every second).
+<!-- bench:start -->
 
-Environment: Arch Linux, Intel(R) Core(TM) i5-9300HF CPU @ 2.40GHz, single-threaded event loop.
+**Throughput** (operations/second, pipeline depth 32, 50000 requests per operation, median of 5 runs, 100,000 random keys):
+
+| Operation | default (`--fsync everysec`) | 8 clients | `--fsync always` | default + 1 follower attached |
+|---|---|---|---|---|
+| SET | 836k (794k-920k) | 1125k (1099k-1154k) | 44k (43k-45k) | 862k (837k-890k) |
+| GET | 1377k (1263k-1578k) | 2293k (2030k-2308k) | 1493k (1284k-1544k) | 1408k (1174k-1547k) |
+| ZADD | 768k (708k-795k) | 960k (954k-968k) | 43k (43k-44k) | 731k (642k-736k) |
+| ZSCORE | 1500k (1287k-1657k) | 2365k (2175k-2424k) | 1528k (1259k-1603k) | 1497k (1341k-1576k) |
+
+**Round-trip latency** (pipeline depth 1, single client, median of 5 runs, microseconds):
+
+| Operation | p50 | p99 | p99.9 |
+|---|---|---|---|
+| SET | 14.4 | 23.1 | 43.8 |
+| GET | 12.0 | 16.6 | 21.5 |
+| ZADD | 14.8 | 22.0 | 37.6 |
+| ZSCORE | 12.1 | 16.1 | 22.2 |
+
+_Environment: AMD Ryzen 5 220 w/ Radeon 740M Graphics, 12 cores, Arch Linux, kernel 7.3.6-arch1-1, g++ (GCC) 16.2.1 20260810; commit `fe2ba08+local-changes`; data on `btrfs`; not pinned to cores. Ranges in parentheses are min-max over the runs. Client and servers share this one machine._
+
+<!-- bench:end -->
+
+How to read these numbers:
+
+- Keys are drawn at random from a 100,000-key space and GET/ZSCORE run against a loaded dataset,
+  so this is not the best case of hitting a single hot key.
+- Throughput uses one connection with 32 requests in flight (and 8 connections in the second column).
+  Latency is measured per request, in nanoseconds, from when its batch was sent to when its reply
+  arrived. At depth 1 that is the true round trip; deeper pipelines add queueing, so latency is reported at depth 1.
+- `--fsync always` fsyncs once per batch before any reply, so it measures your disk as much as the server.
+  The default `everysec` writes before replying but fsyncs about once a second.
+- The follower column attaches one follower on the same machine. The follower competes for CPU
+  unless you pin cores with `--cpus`; the leader's own cost for replication is small (see `docs/`).
+- Everything runs on one machine over loopback, so network latency is not included.
 
 ---
 
