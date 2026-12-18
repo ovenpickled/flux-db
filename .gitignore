@@ -41,19 +41,20 @@
 *.dwo
 
 # Compiled binaries
-client
-server
-test_avl
-test_offset
-test_heap
-benchmark
-test_*
+/client
+/server
+/test_avl
+/test_offset
+/test_heap
+/test_wal
+/test_metrics
+/benchmark
 
 # AOF log
-aof.log
+/aof.log
 
 # WAL log
-wal.log
+/wal.log
 
 # Editor artifacts
 .vscode/
@@ -62,3 +63,5 @@ wal.log
 *~
 .DS_Store
 __pycache__/
+*.pyc
++/.bench-data/

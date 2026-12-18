@@ -26,6 +26,10 @@ CONFIGS = {
                       "grafanaDashboard.enabled=true", "podDisruptionBudget.enabled=true"],
     "no persistence": ["persistence.enabled=false"],
     "custom ports/fsync": ["server.port=4000", "server.metricsPort=4001", "server.fsync=always"],
+    "replication x3": ["replicaCount=3", "replication.enabled=true", "metrics.serviceMonitor.enabled=true",
+                       "metrics.prometheusRule.enabled=true", "grafanaDashboard.enabled=true",
+                       "podDisruptionBudget.enabled=true"],
+    "replication, leader=1": ["replicaCount=3", "replication.enabled=true", "replication.leaderOrdinal=1"],
 }
 
 
@@ -54,14 +58,47 @@ def main():
             json.loads(c["data"]["fluxdb.json"])          # dashboard must be valid JSON
         print("ok  %-20s %d objects" % (name, len(docs)))
 
-    # the replication guard must refuse N>1 until Raft exists
-    r = subprocess.run([HELM, "template", "t", CHART, "--set", "replicaCount=3"],
-                       capture_output=True, text=True)
-    if r.returncode == 0 or "not supported yet" not in r.stderr:
-        failures += 1
-        print("INVALID: replicaCount=3 should be rejected")
-    else:
-        print("ok  replicaCount=3 is rejected")
+    # chart guards: (values, must succeed?, text expected in the error)
+    guards = [
+        (["replicaCount=3"], False, "requires replication.enabled"),
+        (["replicaCount=3", "replication.enabled=true"], True, ""),
+        (["replicaCount=3", "replication.enabled=true", "replication.leaderOrdinal=3"], False, "leaderOrdinal"),
+        (["replicaCount=3", "replication.enabled=true", "replication.leaderOrdinal=-1"], False, "leaderOrdinal"),
+        (["server.fsync=maybe"], False, "server.fsync"),
+    ]
+    for sets, should_pass, text in guards:
+        cmd = [HELM, "template", "t", CHART]
+        for x in sets:
+            cmd += ["--set", x]
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if (r.returncode == 0) != should_pass or (not should_pass and text not in r.stderr):
+            failures += 1
+            print("INVALID guard behaviour for %s: rc=%d %s" % (sets, r.returncode, r.stderr.strip()[:120]))
+    print("ok  chart guards")
+
+    # Actually run the generated launch script (with the server stubbed out) for every
+    # ordinal: the leader must get no --replicaof, followers must point at the leader pod.
+    for leader in (0, 1):
+        sets = ["replicaCount=3", "replication.enabled=true", "replication.leaderOrdinal=%d" % leader]
+        for d in render(sets):
+            if d["kind"] != "StatefulSet":
+                continue
+            c = d["spec"]["template"]["spec"]["containers"][0]
+            script = c["args"][0].replace("/app/server", "printf '%s\\n'")
+            for ordinal in range(3):
+                host = "t-fluxdb-%d" % ordinal
+                r = subprocess.run(["sh", "-c", script], capture_output=True, text=True,
+                                   env={"HOSTNAME": host, "PATH": os.environ["PATH"]})
+                args = r.stdout.split()
+                want_follower = ordinal != leader
+                target = "t-fluxdb-%d.t-fluxdb-headless.demo.svc:1234" % leader
+                ok = (r.returncode == 0 and ("--replicaof" in args) == want_follower and
+                      (not want_follower or args[args.index("--replicaof") + 1] == target) and
+                      args[args.index("--node-id") + 1] == host)
+                if not ok:
+                    failures += 1
+                    print("INVALID launch script: leader=%d host=%s -> rc=%d %s %s" % (leader, host, r.returncode, args, r.stderr))
+    print("ok  launch script picks the right role for every ordinal")
     sys.exit(1 if failures else 0)
 
 

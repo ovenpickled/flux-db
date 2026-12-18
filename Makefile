@@ -58,10 +58,12 @@ test: server client test_avl test_offset test_heap test_wal test_metrics
 	python3 tests/test_cmds.py
 	python3 tests/test_persistence.py
 	python3 tests/test_metrics.py
+	python3 tests/test_replication.py
+	python3 tools/run_benchmarks.py --runs 1 --requests 3000 --no-follower --data-root /tmp/flux-bench-smoke > /dev/null
 
 # Benchmark
 benchmark: $(BENCHMARK_SRC)
-	$(CXX) $(CXXFLAGS) $^ -o $@
+	$(CXX) $(CXXFLAGS) $^ -o $@ -pthread
 
 # Debug build with sanitizers
 debug: CXXFLAGS += $(SANFLAGS)

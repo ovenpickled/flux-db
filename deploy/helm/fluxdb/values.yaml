@@ -1,8 +1,18 @@
 # Flux DB Helm chart values.
 
-# M1 ships a SINGLE node. Replication (Raft) arrives in a later milestone, so the
-# chart refuses replicaCount > 1 rather than quietly creating N unrelated databases.
+# Number of pods. More than 1 requires replication.enabled=true: otherwise the chart
+# would create N unrelated databases, so it refuses.
 replicaCount: 1
+
+# Asynchronous leader-follower replication (see docs/runbook.md for what it does NOT give you:
+# a leader failure can lose acknowledged writes, and failover is manual).
+replication:
+  enabled: false
+  # The pod with this ordinal is the leader; every other pod follows it. The main Service
+  # points at the leader, "<name>-read" spreads (possibly stale) reads over all pods.
+  leaderOrdinal: 0
+  alerts:
+    lagRecords: 1000      # FluxDBReplicaLagging fires above this many records behind
 
 image:
   repository: fluxdb

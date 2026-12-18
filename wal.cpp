@@ -6,6 +6,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <algorithm>
 #include <atomic>
 #include <time.h>
 
@@ -161,6 +162,8 @@ WalScan wal_scan(const char *path, const std::function<void(const WalRecord &)> 
                   std::to_string(res.last_index + 1) + ", found " + std::to_string(rec.index);
       return res;
     }
+    rec.offset = pos;
+    rec.crc = crc;
     if (fn) fn(rec);
     res.last_index = rec.index;
     res.records++;
@@ -187,7 +190,15 @@ static struct {
   uint64_t recovered_records = 0;
   bool torn_tail_recovered = false;
   std::atomic<uint64_t> fsyncs{0};
+  // replication support
+  int rfd = -1;                       // read-only fd for cursors
+  bool suppress = false;              // wal_append() is a no-op
+  uint32_t last_crc = 0;
+  uint64_t written_index = 0;         // last index that is in the file (not just buffered)
+  std::vector<std::pair<uint64_t, uint64_t>> sparse;   // (index, file offset) every k_sparse records
 } g_wal;
+
+static const uint64_t k_sparse = 128;
 
 static Histogram g_fsync_hist(k_fsync_latency_bounds);
 
@@ -236,7 +247,13 @@ WalScan wal_open(const char *path, WalFsync mode,
   assert(g_wal.fd < 0);
   g_wal.mode = mode;
   g_wal.replaying = true;
-  WalScan res = wal_scan(path, replay);
+  g_wal.sparse.clear();
+  g_wal.last_crc = 0;
+  WalScan res = wal_scan(path, [&](const WalRecord &r) {
+    if ((r.index - 1) % k_sparse == 0) g_wal.sparse.emplace_back(r.index, r.offset);
+    g_wal.last_crc = r.crc;
+    if (replay) replay(r);
+  });
   g_wal.replaying = false;
   if (res.corrupt) {
     fprintf(stderr, "[wal] fatal: %s is corrupt: %s\n", path, res.error.c_str());
@@ -261,6 +278,9 @@ WalScan wal_open(const char *path, WalFsync mode,
   fsync_dir_of(path);
 
   g_wal.fd = fd;
+  g_wal.rfd = open(path, O_RDONLY);
+  if (g_wal.rfd < 0) wal_die("open (read)");
+  g_wal.written_index = res.last_index;
   g_wal.next_index = res.last_index + 1;
   g_wal.dirty = false;
   g_wal.file_bytes = res.valid_bytes;
@@ -278,15 +298,23 @@ void wal_close() {
     close(g_wal.fd);
     g_wal.fd = -1;
   }
+  if (g_wal.rfd >= 0) {
+    close(g_wal.rfd);
+    g_wal.rfd = -1;
+  }
+  g_wal.suppress = false;
   g_wal.buf.clear();
   g_wal.dirty = false;
 }
 
 uint64_t wal_append(const std::vector<std::string> &cmd, uint64_t term) {
-  if (g_wal.replaying) return 0;
+  if (g_wal.replaying || g_wal.suppress) return 0;
   assert(g_wal.fd >= 0);
   uint64_t index = g_wal.next_index++;
+  size_t start = g_wal.buf.size();
+  if ((index - 1) % k_sparse == 0) g_wal.sparse.emplace_back(index, g_wal.file_bytes + start);
   encode_record(g_wal.buf, index, term, WAL_REC_CMD, cmd);
+  memcpy(&g_wal.last_crc, g_wal.buf.data() + start + 4, 4);
   g_wal.records_appended++;
   return index;
 }
@@ -297,6 +325,7 @@ void wal_sync_point() {
   write_all_or_die(g_wal.fd, g_wal.buf.data(), g_wal.buf.size());
   g_wal.bytes_written += g_wal.buf.size();
   g_wal.file_bytes += g_wal.buf.size();
+  g_wal.written_index = g_wal.next_index - 1;
   g_wal.buf.clear();
   g_wal.dirty = true;
   if (g_wal.mode == WAL_FSYNC_ALWAYS) {
@@ -330,3 +359,123 @@ WalStats wal_stats() {
 }
 
 const Histogram &wal_fsync_histogram() { return g_fsync_hist; }
+
+// ---- replication support ------------------------------------------------------
+
+int wal_parse_record(const uint8_t *p, size_t avail, WalRecord &rec, size_t *used) {
+  if (avail < k_header) return 0;
+  uint32_t len = 0, crc = 0;
+  memcpy(&len, p, 4);
+  memcpy(&crc, p + 4, 4);
+  if (len > k_max_payload) return -1;
+  if (avail < k_header + (size_t)len) return 0;
+  const uint8_t *payload = p + k_header;
+  if (wal_crc32(payload, len) != crc) return -1;
+  if (!decode_payload(payload, len, rec)) return -1;
+  rec.crc = crc;
+  *used = k_header + (size_t)len;
+  return 1;
+}
+
+bool wal_append_raw(const uint8_t *data, size_t len) {
+  if (g_wal.replaying || g_wal.fd < 0) return false;
+  WalRecord r;
+  size_t used = 0;
+  if (wal_parse_record(data, len, r, &used) != 1 || used != len) return false;
+  if (r.index != g_wal.next_index) return false;
+  size_t start = g_wal.buf.size();
+  if ((r.index - 1) % k_sparse == 0) g_wal.sparse.emplace_back(r.index, g_wal.file_bytes + start);
+  g_wal.buf.append((const char *)data, len);
+  g_wal.next_index++;
+  g_wal.records_appended++;
+  g_wal.last_crc = r.crc;
+  return true;
+}
+
+void wal_suppress_append(bool on) { g_wal.suppress = on; }
+uint32_t wal_last_crc() { return g_wal.last_crc; }
+
+static bool pread_full(int fd, void *buf, size_t n, uint64_t off) {
+  uint8_t *p = (uint8_t *)buf;
+  while (n > 0) {
+    ssize_t rv = pread(fd, p, n, (off_t)off);
+    if (rv < 0 && errno == EINTR) continue;
+    if (rv <= 0) return false;
+    p += rv;
+    n -= (size_t)rv;
+    off += (uint64_t)rv;
+  }
+  return true;
+}
+
+bool wal_cursor_open(uint64_t from_index, WalCursor &cur) {
+  if (g_wal.rfd < 0 || from_index < 1 || from_index > g_wal.written_index + 1) return false;
+  if (from_index == g_wal.written_index + 1) {
+    cur.next_index = from_index;
+    cur.offset = g_wal.file_bytes;
+    return true;
+  }
+  // nearest sparse entry at or before from_index, then walk record headers
+  size_t lo = 0, hi = g_wal.sparse.size();
+  while (lo < hi) {                       // first entry with index > from_index
+    size_t mid = (lo + hi) / 2;
+    if (g_wal.sparse[mid].first <= from_index) lo = mid + 1; else hi = mid;
+  }
+  if (lo == 0) return false;
+  uint64_t idx = g_wal.sparse[lo - 1].first;
+  uint64_t off = g_wal.sparse[lo - 1].second;
+  while (idx < from_index) {
+    uint32_t len = 0;
+    if (!pread_full(g_wal.rfd, &len, 4, off)) return false;
+    off += k_header + len;
+    idx++;
+  }
+  cur.next_index = idx;
+  cur.offset = off;
+  return true;
+}
+
+size_t wal_cursor_read(WalCursor &cur, size_t max_bytes, std::string &out, uint64_t *last_index) {
+  uint64_t avail = g_wal.file_bytes > cur.offset ? g_wal.file_bytes - cur.offset : 0;
+  if (avail < k_header) return 0;
+  // One pread for the whole batch, then split it into records in memory.
+  size_t want = (size_t)std::min<uint64_t>(avail, std::max<size_t>(max_bytes, k_header));
+  std::string chunk(want, '\0');
+  if (!pread_full(g_wal.rfd, &chunk[0], want, cur.offset)) return 0;
+
+  size_t pos = 0;
+  uint64_t count = 0;
+  while (pos + k_header <= chunk.size()) {
+    uint32_t len = 0;
+    memcpy(&len, chunk.data() + pos, 4);
+    size_t total = k_header + (size_t)len;
+    if (pos + total > chunk.size()) break;                  // record continues past the chunk
+    pos += total;
+    count++;
+  }
+  if (count == 0) {
+    // the first record alone is bigger than max_bytes: read exactly that record
+    uint32_t len = 0;
+    memcpy(&len, chunk.data(), 4);
+    size_t total = k_header + (size_t)len;
+    if (cur.offset + total > g_wal.file_bytes) return 0;    // not fully written yet
+    chunk.resize(total);
+    if (total > want && !pread_full(g_wal.rfd, &chunk[0], total, cur.offset)) return 0;
+    pos = total;
+    count = 1;
+  }
+  out.append(chunk.data(), pos);
+  cur.offset += pos;
+  cur.next_index += count;
+  if (last_index) *last_index = cur.next_index - 1;
+  return pos;
+}
+
+bool wal_crc_at(uint64_t index, uint32_t *crc) {
+  WalCursor cur;
+  if (index < 1 || index > g_wal.written_index || !wal_cursor_open(index, cur)) return false;
+  uint8_t hdr[8];
+  if (!pread_full(g_wal.rfd, hdr, 8, cur.offset)) return false;
+  memcpy(crc, hdr + 4, 4);
+  return true;
+}

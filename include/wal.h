@@ -43,6 +43,9 @@ struct WalRecord {
   uint64_t term = 0;
   uint8_t type = WAL_REC_CMD;
   std::vector<std::string> cmd;
+  // filled in by wal_scan / wal_parse_record (not part of the encoding)
+  uint64_t offset = 0;     // file offset of the record header (scan only)
+  uint32_t crc = 0;        // CRC-32 stored in the record header
 };
 
 struct WalScan {
@@ -85,6 +88,42 @@ bool wal_dirty();
 
 uint64_t wal_last_index();
 WalFsync wal_mode();
+
+// ---- replication support ----------------------------------------------------
+//
+// The leader streams its own log bytes to followers; a follower stores the very
+// same bytes, so every node's WAL is byte-identical up to its last index.
+
+// Parse one record from raw bytes (as read from a file or received from a leader).
+// Returns 1 and sets *used on success, 0 if more bytes are needed, -1 if the
+// bytes are corrupt (bad length, CRC or encoding).
+int wal_parse_record(const uint8_t *data, size_t avail, WalRecord &rec, size_t *used);
+
+// Append an already-encoded record verbatim. Fails (false) unless it parses and
+// its index is exactly wal_last_index()+1. Used by followers.
+bool wal_append_raw(const uint8_t *data, size_t len);
+
+// While suppressed, wal_append() does nothing. A follower applies replicated
+// commands through the normal command path without logging them a second time.
+void wal_suppress_append(bool on);
+
+// CRC of the most recent record (0 if the log is empty). Two logs that agree on
+// (index, crc) at the tail hold the same record there.
+uint32_t wal_last_crc();
+
+// Read-only cursor over records that are already in the file (not the unwritten
+// buffer). `offset` is a file offset, `next_index` the record it points at.
+struct WalCursor {
+  uint64_t next_index = 0;
+  uint64_t offset = 0;
+};
+// Position at `from_index` (1 .. last written index + 1). False if out of range.
+bool wal_cursor_open(uint64_t from_index, WalCursor &cur);
+// Append whole raw records to `out`, up to max_bytes (always at least one record
+// if any is available). Returns bytes appended; sets *last_index to the last record.
+size_t wal_cursor_read(WalCursor &cur, size_t max_bytes, std::string &out, uint64_t *last_index);
+// CRC stored for the record at `index` (must be a written record).
+bool wal_crc_at(uint64_t index, uint32_t *crc);
 
 // Counters for the metrics endpoint. Safe to call from the main thread.
 struct WalStats {

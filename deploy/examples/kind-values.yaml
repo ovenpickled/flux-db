@@ -1,0 +1,10 @@
+replicaCount: 3
+replication:
+  enabled: true
+metrics:
+  serviceMonitor:
+    enabled: true
+  prometheusRule:
+    enabled: true
+grafanaDashboard:
+  enabled: true

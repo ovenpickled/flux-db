@@ -6,6 +6,15 @@ Try it:
   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "fluxdb.fullname" . }} {{ .Values.server.port }}:{{ .Values.server.port }}
   FLUX_PORT={{ .Values.server.port }} ./client set hello world
 
+{{- if .Values.replication.enabled }}
+
+Replication is ON: {{ .Values.replicaCount }} pods, leader = {{ include "fluxdb.fullname" . }}-{{ .Values.replication.leaderOrdinal }}.
+  writes + reads : {{ include "fluxdb.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.server.port }}   (leader only)
+  reads only     : {{ include "fluxdb.fullname" . }}-read.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.server.port }}   (may be stale)
+  check roles    : kubectl -n {{ .Release.Namespace }} exec {{ include "fluxdb.fullname" . }}-0 -- /app/client role   (needs FLUX_PORT={{ .Values.server.port }})
+Replication is asynchronous and failover is manual: see docs/runbook.md.
+{{- end }}
+
 Metrics:
   kubectl -n {{ .Release.Namespace }} port-forward pod/{{ include "fluxdb.fullname" . }}-0 {{ .Values.server.metricsPort }}:{{ .Values.server.metricsPort }}
   curl localhost:{{ .Values.server.metricsPort }}/metrics

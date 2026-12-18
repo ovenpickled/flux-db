@@ -1,8 +1,8 @@
 # Deploying Flux DB on Kubernetes
 
-The Helm chart in `helm/fluxdb` runs a **single-node** Flux DB as a StatefulSet with a
-persistent volume, health probes, and Prometheus metrics. (Replication comes with the
-Raft milestone; the chart refuses `replicaCount > 1` until then.)
+The Helm chart in `helm/fluxdb` runs Flux DB as a StatefulSet with persistent volumes, health probes and
+Prometheus metrics: a single node by default, or a leader with asynchronous followers
+(`replication.enabled`).
 
 ## Try it locally with kind
 
@@ -17,6 +17,17 @@ make client && ./client set hello world && ./client get hello
 kubectl port-forward pod/flux-fluxdb-0 9100:9100 &
 curl localhost:9100/metrics | head
 ```
+
+## Leader plus followers
+
+```bash
+helm upgrade flux deploy/helm/fluxdb --set replicaCount=3 --set replication.enabled=true
+kubectl rollout status sts/flux-fluxdb
+kubectl exec flux-fluxdb-1 -- sh -c 'FLUX_PORT=1234 /app/client role'   # follower, link_up = 1
+```
+Pod 0 is the leader (`replication.leaderOrdinal`). `flux-fluxdb` reaches the leader; `flux-fluxdb-read`
+reaches every pod (reads may be stale). Replication is asynchronous and failover is manual, see
+[`docs/runbook.md`](../docs/runbook.md). Without `replication.enabled`, the chart refuses `replicaCount > 1`.
 
 ## With Prometheus and Grafana (kube-prometheus-stack)
 
