@@ -152,6 +152,22 @@ FLUX_PORT=1235 ./client set a b      # (err) 5 not the leader; writes go to 127.
 - A follower that fails to apply a record stops replicating (and says so) rather than drifting.
 - The log is never compacted yet, so a new follower replays the full history.
 
+## Failure testing
+
+[`jepsen/`](jepsen/README.md) is a Jepsen-style harness written in Go. It runs real server
+processes under faults (`kill -9`, a partitioned or slow replication link, promoting a follower),
+records every client operation, and uses [Porcupine](https://github.com/anishathalye/porcupine)
+to check whether the history is linearizable.
+
+```bash
+make server && make jepsen
+```
+
+It currently confirms that acknowledged writes survive a crash and restart, and that
+**asynchronous replication loses acknowledged writes on failover** and serves stale reads from
+followers. Those two expected failures are the baseline that consensus replication will be
+measured against. Each run writes a timeline you can open in a browser.
+
 ## Benchmarks
 
 Reproduce (and refresh the numbers below) with:

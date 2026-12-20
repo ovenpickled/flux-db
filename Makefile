@@ -53,7 +53,7 @@ test_metrics: $(TEST_METRICS_SRC)
 	$(CXX) $(CXXFLAGS) $^ -o $@
 
 # Run every test: unit tests + integration tests (each spawns its own server)
-test: server client test_avl test_offset test_heap test_wal test_metrics
+test: server client test_avl test_offset test_heap test_wal test_metrics benchmark
 	./test_avl && ./test_offset && ./test_heap && ./test_wal && ./test_metrics
 	python3 tests/test_cmds.py
 	python3 tests/test_persistence.py
@@ -76,3 +76,10 @@ clean:
 # Container image (VERSION is stamped into fluxdb_build_info)
 docker:
 	docker build --build-arg VERSION=$(VERSION) -t fluxdb:$(VERSION) .
+
+# Jepsen-style fault injection + linearizability checking (needs Go; see jepsen/README.md)
+jepsen-test:
+	cd jepsen && go vet ./... && go test -count=1 ./...
+
+jepsen: server
+	cd jepsen && go run . -scenario all -server ../server
