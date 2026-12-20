@@ -26,3 +26,19 @@ jobs:
       - run: pip install kubernetes-validate pyyaml
       - run: helm lint deploy/helm/fluxdb
       - run: python3 deploy/scripts/validate_chart.py
+
+  jepsen:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: jepsen/go.mod
+      - run: make server
+      - run: make jepsen-test
+      - run: make jepsen
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: jepsen-results
+          path: jepsen/results

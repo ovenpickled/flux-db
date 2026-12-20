@@ -65,3 +65,4 @@
 __pycache__/
 *.pyc
 +/.bench-data/
+/jepsen/results/
