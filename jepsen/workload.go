@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -80,11 +81,28 @@ func (r *Recorder) Finish() []porcupine.Operation {
 		r.ops[i].Return = end
 	}
 	r.unknowns = nil
-	return append([]porcupine.Operation(nil), r.ops...)
+	// Values are unique, so an unknown write that no read ever returned cannot affect the
+	// verdict (it can always be placed after everything else). Dropping it keeps the
+	// checker's search small when faults leave many of them.
+	seen := map[string]bool{}
+	for _, op := range r.ops {
+		if op.Input.(kvInput).Op == "get" {
+			seen[op.Output.(kvOutput).Value] = true
+		}
+	}
+	var out []porcupine.Operation
+	for _, op := range r.ops {
+		if op.Metadata == "unknown" && !seen[op.Input.(kvInput).Value] {
+			continue
+		}
+		out = append(out, op)
+	}
+	return out
 }
 
-// Client is one concurrent user. It talks to whichever node the cluster says is the leader
-// (writes) and to readAddr (reads).
+// Client is one concurrent user. In async mode it writes to whichever node the cluster says
+// is the leader and reads from readAddr. In Raft mode it keeps its own guess of the leader
+// and corrects it from redirects and failures, like a real client would.
 type Client struct {
 	ID       int
 	cl       *Cluster
@@ -93,11 +111,35 @@ type Client struct {
 	conns    map[string]*Conn
 	seq      int
 	readAddr func() string
+	hint     int // Raft: the node this client believes is the leader
 }
 
 func NewClient(id int, cl *Cluster, rec *Recorder, seed int64, readAddr func() string) *Client {
 	return &Client{ID: id, cl: cl, rec: rec, rng: rand.New(rand.NewSource(seed + int64(id))),
-		conns: map[string]*Conn{}, readAddr: readAddr}
+		conns: map[string]*Conn{}, readAddr: readAddr, hint: id % len(cl.Nodes)}
+}
+
+func (c *Client) target() string {
+	if c.cl.Raft {
+		return c.cl.Nodes[c.hint].Addr()
+	}
+	return c.cl.LeaderAddr()
+}
+
+func (c *Client) tryAnother() {
+	if c.cl.Raft {
+		c.hint = c.rng.Intn(len(c.cl.Nodes))
+	}
+}
+
+func (c *Client) redirect(message string) {
+	for i, n := range c.cl.Nodes {
+		if strings.HasSuffix(message, "go to "+n.Addr()) {
+			c.hint = i
+			return
+		}
+	}
+	c.tryAnother()
 }
 
 func (c *Client) conn(addr string) (*Conn, error) {
@@ -131,10 +173,11 @@ func (c *Client) write(key string) {
 	c.seq++
 	val := fmt.Sprintf("c%d-%d", c.ID, c.seq) // unique, so any lost or stale value is attributable
 	in := kvInput{Op: "set", Key: key, Value: val}
-	addr := c.cl.LeaderAddr()
+	addr := c.target()
 	cn, err := c.conn(addr)
 	if err != nil {
 		c.rec.stat(func(s *Stats) { s.NotSent++ })
+		c.tryAnother()
 		time.Sleep(20 * time.Millisecond)
 		return
 	}
@@ -145,14 +188,23 @@ func (c *Client) write(key string) {
 	switch {
 	case err != nil && !sent:
 		c.drop(addr)
+		c.tryAnother()
 		c.rec.stat(func(s *Stats) { s.NotSent++; s.Writes-- })
 	case err != nil:
 		c.drop(addr)
+		c.tryAnother()
+		c.rec.addUnknownWrite(c.ID, in, call)
+	case rep.IsErr() && rep.Code == errUnknownOutcome:
+		c.tryAnother()
 		c.rec.addUnknownWrite(c.ID, in, call)
 	case rep.IsErr() && rep.Code == errNotLeader:
+		c.redirect(rep.Str)
 		c.rec.stat(func(s *Stats) { s.Redirected++; s.Writes-- })
 		time.Sleep(20 * time.Millisecond)
 	case rep.IsErr():
+		if rep.Code == errUnavailable {
+			c.tryAnother()
+		}
 		c.rec.stat(func(s *Stats) { s.OtherErrors++; s.Writes-- })
 	default:
 		c.rec.add(c.ID, in, kvOutput{}, call, ret)
@@ -165,6 +217,7 @@ func (c *Client) read(key, addr string) {
 	cn, err := c.conn(addr)
 	if err != nil {
 		c.rec.stat(func(s *Stats) { s.NotSent++ })
+		c.tryAnother()
 		time.Sleep(20 * time.Millisecond)
 		return
 	}
@@ -173,9 +226,16 @@ func (c *Client) read(key, addr string) {
 	ret := c.rec.Now()
 	if err != nil {
 		c.drop(addr) // outcome unknown, and a read that did not answer constrains nothing
+		c.tryAnother()
 		return
 	}
 	if rep.IsErr() {
+		switch rep.Code {
+		case errNotLeader:
+			c.redirect(rep.Str)
+		case errUnavailable:
+			c.tryAnother()
+		}
 		c.rec.stat(func(s *Stats) { s.OtherErrors++ })
 		return
 	}
@@ -190,24 +250,46 @@ func (c *Client) Run(ctx context.Context, keys []string, think time.Duration) {
 		if c.rng.Intn(2) == 0 && !c.rec.writesPaused() {
 			c.write(key)
 		} else {
-			c.read(key, c.readAddr())
+			addr := c.target()
+			if !c.cl.Raft {
+				addr = c.readAddr()
+			}
+			c.read(key, addr)
 		}
 		time.Sleep(think/2 + time.Duration(c.rng.Int63n(int64(think))))
 	}
 }
 
+// WriteUntilAcked proves the healed cluster can still make progress.
+func (c *Client) WriteUntilAcked(key string, timeout time.Duration) bool {
+	for deadline := time.Now().Add(timeout); time.Now().Before(deadline); {
+		before := c.rec.Stats.WritesAcked
+		c.write(key)
+		if c.rec.Stats.WritesAcked > before {
+			return true
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return false
+}
+
 // FinalReads reads every key from the leader once the cluster has healed: the cheapest way
 // to catch an acknowledged write that was lost (the surviving value is older than the write).
-func (c *Client) FinalReads(keys []string) {
+// It returns the keys it could not read, since a skipped check must not look like a pass.
+func (c *Client) FinalReads(keys []string) (unread []string) {
 	for _, k := range keys {
-		for attempt := 0; attempt < 50; attempt++ {
+		ok := false
+		for attempt := 0; attempt < 50 && !ok; attempt++ {
 			before := c.rec.Stats.Reads
-			c.read(k, c.cl.LeaderAddr())
-			if c.rec.Stats.Reads > before {
-				break
+			c.read(k, c.target())
+			if ok = c.rec.Stats.Reads > before; !ok {
+				time.Sleep(100 * time.Millisecond)
 			}
-			time.Sleep(100 * time.Millisecond)
+		}
+		if !ok {
+			unread = append(unread, k)
 		}
 	}
 	c.CloseAll()
+	return unread
 }

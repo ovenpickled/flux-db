@@ -110,7 +110,11 @@ Once the server is running on port 1234, use the client to connect:
 | `--data-dir DIR` | `FLUX_DATA_DIR` | `.` | directory for `wal.log` (created if missing) |
 | `--replicaof HOST:PORT` | `FLUX_REPLICAOF` | *(none)* | start as a read-only follower of that leader |
 | `--node-id NAME` | `FLUX_NODE_ID` | hostname | name this node reports to its leader (metric label) |
-| `--fsync always\|everysec\|no` | `FLUX_FSYNC` | `everysec` | WAL durability |
+| `--fsync always\|everysec\|no` | `FLUX_FSYNC` | `everysec` (`always` in Raft mode) | WAL durability |
+| `--raft-id N` | `FLUX_RAFT_ID` | *(none)* | this node's id; turns on Raft mode |
+| `--raft-peers 1=H:P,2=H:P,...` | `FLUX_RAFT_PEERS` | *(none)* | Raft address of every node, including this one |
+| `--advertise HOST:PORT` | `FLUX_ADVERTISE` | `127.0.0.1:<port>` | client address given out in redirects |
+| `--raft-tick-ms N` | `FLUX_RAFT_TICK_MS` | `100` | heartbeat every 2 ticks, election after 10-20 |
 
 The client reads `FLUX_HOST` / `FLUX_PORT` (default `127.0.0.1:1234`).
 
@@ -152,6 +156,34 @@ FLUX_PORT=1235 ./client set a b      # (err) 5 not the leader; writes go to 127.
 - A follower that fails to apply a record stops replicating (and says so) rather than drifting.
 - The log is never compacted yet, so a new follower replays the full history.
 
+## Raft mode
+
+Three or five nodes elect a leader. A write is appended to the log, stored durably by a
+majority, then applied and answered. Reads are linearizable (ReadIndex). Followers reply
+with error code 5 naming the leader.
+
+```bash
+P=1=127.0.0.1:7001,2=127.0.0.1:7002,3=127.0.0.1:7003
+for i in 1 2 3; do
+  ./server --raft-id $i --raft-peers $P --port 123$i --metrics-port 910$i --data-dir data$i &
+done
+./client -p 1231 role
+```
+
+| Error code | Meaning | What a client should do |
+|---|---|---|
+| 5 | not the leader; nothing was executed | retry at the address in the message |
+| 6 | unavailable; nothing was executed | retry, possibly on another node |
+| 7 | leadership was lost; the write may or may not apply | read before retrying a non-idempotent write |
+
+Limits: the cluster size is fixed, the log is never compacted (it is held in memory and on
+disk), a data directory cannot be converted from standalone to Raft, and peer traffic is
+neither authenticated nor encrypted, so keep the Raft port private. The Helm chart does not
+deploy Raft mode yet.
+
+The core (`raft.cpp`) does no I/O. `make raft_sim && ./raft_sim` runs it through seeded
+crashes and partitions, and `make raft-mutants` checks that the simulator catches planted bugs.
+
 ## Failure testing
 
 [`jepsen/`](jepsen/README.md) is a Jepsen-style harness written in Go. It runs real server
@@ -165,8 +197,8 @@ make server && make jepsen
 
 It currently confirms that acknowledged writes survive a crash and restart, and that
 **asynchronous replication loses acknowledged writes on failover** and serves stale reads from
-followers. Those two expected failures are the baseline that consensus replication will be
-measured against. Each run writes a timeline you can open in a browser.
+followers. Raft mode passes the same failover schedule, plus leader kills, partitions, pauses
+and random faults on five nodes. Each run writes a timeline you can open in a browser.
 
 ## Benchmarks
 

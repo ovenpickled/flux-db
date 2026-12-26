@@ -23,8 +23,12 @@ const (
 	tagArr
 )
 
-// errNotLeader is the error code a follower returns for a write.
-const errNotLeader = 5
+// Error codes the harness cares about.
+const (
+	errNotLeader      = 5 // not executed: go to the leader
+	errUnavailable    = 6 // Raft: not executed, retry
+	errUnknownOutcome = 7 // Raft: leadership lost, the write may or may not happen
+)
 
 const maxFrame = 64 << 20
 

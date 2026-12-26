@@ -36,6 +36,7 @@ enum WalFsync {
 
 enum WalRecordType : uint8_t {
   WAL_REC_CMD = 1,         // a state machine command
+  WAL_REC_NOOP = 2,        // Raft: written by a new leader, applies nothing
 };
 
 struct WalRecord {
@@ -70,7 +71,12 @@ void wal_close();
 
 // Buffer one command for the log and return its index. No I/O happens here.
 // Returns 0 (and does nothing) while replaying during wal_open.
-uint64_t wal_append(const std::vector<std::string> &cmd, uint64_t term = 0);
+uint64_t wal_append(const std::vector<std::string> &cmd, uint64_t term = 0,
+                    uint8_t type = WAL_REC_CMD);
+
+// Raft only: discard the record at `index` and everything after it, durably.
+// False if `index` is more than one past the end of the log.
+bool wal_truncate_from(uint64_t index);
 
 // Call once per event-loop batch, BEFORE sending responses for it.
 // Writes buffered records to the file and, in WAL_FSYNC_ALWAYS mode, fsyncs.

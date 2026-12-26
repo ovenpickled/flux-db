@@ -8,6 +8,7 @@
 #include <sys/stat.h>
 #include <algorithm>
 #include <atomic>
+#include <sched.h>
 #include <time.h>
 
 #include "include/wal.h"
@@ -103,6 +104,33 @@ static bool read_file(const char *path, std::string &out, bool &exists) {
   return ok;
 }
 
+static bool all_zero(const uint8_t *p, size_t n) {
+  for (size_t i = 0; i < n; ++i) {
+    if (p[i] != 0) return false;
+  }
+  return true;
+}
+
+// Is there an intact later record after the damaged one at `bad`? A crash
+// cannot normally leave one, so it means mid-file damage (for example a flipped
+// bit in a length field), and truncating would throw away good records.
+static bool record_follows(const uint8_t *base, size_t bad, size_t size, uint64_t last_index) {
+  const size_t k_min_payload = 8 + 8 + 1 + 4;
+  uint64_t max_index = last_index + 1 + (size - bad) / (k_header + k_min_payload);
+  for (size_t pos = bad + 1; pos + k_header + k_min_payload <= size; ++pos) {
+    uint32_t len = 0, crc = 0;
+    uint64_t index = 0;
+    memcpy(&len, base + pos, 4);
+    memcpy(&crc, base + pos + 4, 4);
+    memcpy(&index, base + pos + k_header, 8);
+    // cheap checks first, so the CRC is rarely computed
+    if (index <= last_index + 1 || index > max_index) continue;
+    if (len < k_min_payload || len > size - pos - k_header) continue;
+    if (wal_crc32(base + pos + k_header, len) == crc) return true;
+  }
+  return false;
+}
+
 WalScan wal_scan(const char *path, const std::function<void(const WalRecord &)> &fn) {
   WalScan res;
   std::string data;
@@ -131,12 +159,20 @@ WalScan wal_scan(const char *path, const std::function<void(const WalRecord &)> 
   res.valid_bytes = pos;
   while (pos < data.size()) {
     size_t remaining = data.size() - pos;
+    // a power loss can extend the file with zeros that were never written
+    if (all_zero(base + pos, remaining)) { res.torn_tail = true; break; }
     if (remaining < k_header) { res.torn_tail = true; break; }
     uint32_t len = 0, crc = 0;
     memcpy(&len, base + pos, 4);
     memcpy(&crc, base + pos + 4, 4);
     if (k_header + (size_t)len > remaining) {
-      // cut off by EOF: classic torn write
+      // cut off by EOF: a torn write, unless good records still follow
+      if (record_follows(base, pos, data.size(), res.last_index)) {
+        res.corrupt = true;
+        res.error = "bad record length at offset " + std::to_string(pos) +
+                    " with valid records after it";
+        return res;
+      }
       res.torn_tail = true;
       break;
     }
@@ -294,9 +330,12 @@ WalScan wal_open(const char *path, WalFsync mode,
 void wal_close() {
   if (g_wal.fd >= 0) {
     wal_sync_point();
+    // a background wal_fsync_if_dirty() may still be using the descriptor
+    while (g_wal.syncing.exchange(true)) sched_yield();
     (void)fsync(g_wal.fd);
     close(g_wal.fd);
     g_wal.fd = -1;
+    g_wal.syncing = false;
   }
   if (g_wal.rfd >= 0) {
     close(g_wal.rfd);
@@ -307,13 +346,13 @@ void wal_close() {
   g_wal.dirty = false;
 }
 
-uint64_t wal_append(const std::vector<std::string> &cmd, uint64_t term) {
+uint64_t wal_append(const std::vector<std::string> &cmd, uint64_t term, uint8_t type) {
   if (g_wal.replaying || g_wal.suppress) return 0;
   assert(g_wal.fd >= 0);
   uint64_t index = g_wal.next_index++;
   size_t start = g_wal.buf.size();
   if ((index - 1) % k_sparse == 0) g_wal.sparse.emplace_back(index, g_wal.file_bytes + start);
-  encode_record(g_wal.buf, index, term, WAL_REC_CMD, cmd);
+  encode_record(g_wal.buf, index, term, type, cmd);
   memcpy(&g_wal.last_crc, g_wal.buf.data() + start + 4, 4);
   g_wal.records_appended++;
   return index;
@@ -332,6 +371,24 @@ void wal_sync_point() {
     timed_fdatasync();
     g_wal.dirty = false;
   }
+}
+
+bool wal_truncate_from(uint64_t index) {
+  wal_sync_point();
+  if (index < 1 || index > g_wal.written_index + 1) return false;
+  if (index == g_wal.written_index + 1) return true;
+  WalCursor cur;
+  uint32_t crc = 0;
+  if (!wal_cursor_open(index, cur)) return false;
+  if (index > 1 && !wal_crc_at(index - 1, &crc)) return false;
+  if (ftruncate(g_wal.fd, (off_t)cur.offset) != 0) wal_die("ftruncate");
+  if (fdatasync(g_wal.fd) != 0) wal_die("fdatasync");
+  g_wal.next_index = index;
+  g_wal.written_index = index - 1;
+  g_wal.file_bytes = cur.offset;
+  g_wal.last_crc = crc;
+  while (!g_wal.sparse.empty() && g_wal.sparse.back().first >= index) g_wal.sparse.pop_back();
+  return true;
 }
 
 void wal_fsync_if_dirty() {

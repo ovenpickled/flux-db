@@ -80,6 +80,9 @@ func main() {
 		st := out.Stats
 		fmt.Printf("   %d operations: %d writes (%d acknowledged, %d unknown outcome), %d reads; %d not sent, %d redirected\n",
 			out.Ops, st.Writes, st.WritesAcked, st.WritesUnknown, st.Reads, st.NotSent, st.Redirected)
+		for _, p := range out.Problems {
+			fmt.Printf("   FAILED: %s\n", p)
+		}
 		for _, n := range out.Notes {
 			fmt.Printf("   fact: %s\n", n)
 		}

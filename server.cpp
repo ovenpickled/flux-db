@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <errno.h>
 #include <math.h>     // isnan
+#include <stdarg.h>
 
 // system
 #include <time.h>
@@ -22,6 +23,8 @@
 #include <sys/types.h>
 
 // C++
+#include <algorithm>
+#include <map>
 #include <vector>
 #include <string>
 
@@ -34,6 +37,8 @@
 #include "include/thread_pool.h"
 #include "include/wal.h"
 #include "include/metrics.h"
+#include "include/raft.h"
+#include "include/raft_io.h"
 
 
 static void msg(const char *msg) {
@@ -129,7 +134,14 @@ struct Conn {
 	WalCursor cursor;            // is_repl_down: next record to send
 	uint64_t ack_index = 0;      // is_repl_down: last index the follower reported applying
 	uint64_t last_hb_ms = 0;     // is_repl_down: when the last heartbeat was queued
-	std::string peer_id;         // is_repl_down: the follower's --node-id
+  std::string peer_id;         // is_repl_down: the follower's --node-id
+
+	// Raft mode (see g_raft)
+	bool is_raft_in = false;     // a peer sends us its messages here
+	bool is_raft_out = false;    // we send our messages to one peer here
+	raft::NodeId raft_peer = 0;
+	uint32_t pending_writes = 0; // replies still waiting for a commit
+	uint32_t pending_reads = 0;  // replies still waiting for a ReadIndex round
 
 	//buffered input and output
 	Buffer incoming;     //data to be parsed by the application
@@ -208,8 +220,62 @@ static uint64_t g_last_repl_tick_ms = 0;
 const size_t k_repl_batch = 256 * 1024;          // max bytes per 'R' frame / queued per follower
 const size_t k_max_frame = 80u << 20;            // larger than any single WAL record
 
+// ---- Raft state (main thread only) ------------------------------------------
+// Enabled by --raft-id/--raft-peers. The WAL is the Raft log: a command is
+// appended, replicated to a majority, and only then applied and answered.
+struct RaftPeer {
+  raft::NodeId id = 0;
+  std::string host;
+  int port = 0;
+  Conn *out = NULL;               // our connection to the peer
+  uint64_t connected_ms = 0;
+  uint64_t next_connect_ms = 0;
+  uint64_t heard_ms = 0;          // last message received from the peer
+  std::string client_addr;        // where clients reach it (from its hello)
+};
+struct PendingOp {
+  int fd = -1;
+  uint64_t conn_id = 0;
+  size_t cmd_idx = 0;
+  uint64_t start_ns = 0;
+  std::vector<std::string> cmd;   // reads only: run once the index is applied
+};
+static struct {
+  raft::Node *node = NULL;        // NULL: not in Raft mode
+  raft::NodeId id = 0;
+  std::string dir;
+  std::string advertise;
+  std::vector<RaftPeer> peers;    // everyone but us
+  uint32_t tick_ms = 100;
+  uint64_t next_tick_ms = 0;
+  std::map<uint64_t, PendingOp> writes;   // by log index, all of term write_term
+  uint64_t write_term = 0;
+  std::map<uint64_t, PendingOp> reads;    // by ctx
+  uint64_t read_term = 0;
+  uint64_t next_ctx = 0;
+  uint64_t applied = 0;
+  raft::NodeId last_leader = 0;
+  uint64_t leader_changes = 0;
+  std::vector<std::pair<int, uint64_t>> resume;   // conns with a reply to flush
+} g_raft;
+
+static bool raft_on() { return g_raft.node != NULL; }
+
+// does this node accept writes (and therefore drive key expiry)?
+static bool is_leader() {
+  return raft_on() ? g_raft.node->role() == raft::Role::Leader : g_repl.role == ROLE_LEADER;
+}
+
 // called from conn_destroy: keep g_repl free of dangling Conn pointers
 static void repl_on_conn_destroy(Conn *c) {
+  if (c -> is_raft_out) {
+    for (RaftPeer &p : g_raft.peers) {
+      if (p.out == c) {
+        p.out = NULL;
+        p.next_connect_ms = get_monotonic_msec() + 100;
+      }
+    }
+  }
   if (c -> is_repl_up) {
     if (g_repl.link_up) {
       g_repl.link_resets++;
@@ -237,7 +303,7 @@ static size_t cmd_index(const std::vector<std::string> &cmd) {
 }
 
 //application callback when the listening socket is ready
-static int32_t handle_accept(int fd, bool is_http) {
+static int32_t handle_accept(int fd, bool is_http, bool is_raft = false) {
 	//accept
 	struct sockaddr_in client_addr = {};
 	socklen_t addrlen = sizeof(client_addr);
@@ -247,7 +313,7 @@ static int32_t handle_accept(int fd, bool is_http) {
 		return -1;
 	}
 	uint32_t ip = client_addr.sin_addr.s_addr;
-	if (!is_http) fprintf(stderr, "new client from %u.%u.%u.%u.%u\n", ip & 255, (ip >> 8) & 255, (ip >> 16) & 255, ip >> 24, ntohs(client_addr.sin_port)
+	if (!is_http && !is_raft) fprintf(stderr, "new client from %u.%u.%u.%u.%u\n", ip & 255, (ip >> 8) & 255, (ip >> 16) & 255, ip >> 24, ntohs(client_addr.sin_port)
 	       );
 
 	//set the new connection fd to nonblocking mode
@@ -259,12 +325,19 @@ static int32_t handle_accept(int fd, bool is_http) {
 	conn -> id = g_next_conn_id++;
 	conn -> want_read = true;
 	conn -> is_http = is_http;
-	if (!is_http) {
+	conn -> is_raft_in = is_raft;
+	if (!is_http && !is_raft) {
 		g_m.connections_accepted++;
 		g_m.clients++;
 	}
   conn -> last_active_ms = get_monotonic_msec();
-  dlist_insert_before(&g_data.idle_list, &conn -> idle_node);
+  if (is_raft) {
+    dlist_init(&conn -> idle_node);       // peer links never idle out
+    int val = 1;
+    setsockopt(connfd, SOL_SOCKET, SO_KEEPALIVE, &val, sizeof(val));
+  } else {
+    dlist_insert_before(&g_data.idle_list, &conn -> idle_node);
+  }
 
   // put it into the map
   if (g_data.fd2conn.size() <= (size_t)conn -> fd) {
@@ -276,7 +349,8 @@ static int32_t handle_accept(int fd, bool is_http) {
 }
 
 static void conn_destroy(Conn *conn) {
-  if (!conn -> is_http && !conn -> is_repl_up && !conn -> is_repl_down) {
+  if (!conn -> is_http && !conn -> is_repl_up && !conn -> is_repl_down &&
+      !conn -> is_raft_in && !conn -> is_raft_out) {
     g_m.clients--;
   }
   repl_on_conn_destroy(conn);
@@ -340,6 +414,8 @@ enum {
   ERR_BAD_TYP = 3,        // Unexpected value type
   ERR_BAD_ARG = 4,        // Bad arguments
   ERR_NOT_LEADER = 5,     // Write sent to a follower (message names the leader)
+  ERR_UNAVAILABLE = 6,    // Raft: not executed, safe to retry
+  ERR_UNKNOWN_OUTCOME = 7,// Raft: leadership lost; the write may or may not happen
 };
 
 // data types of serialized data
@@ -423,6 +499,7 @@ struct Entry {
 	std::string key;
   // for TTL
   size_t heap_idx = -1;    // array index to the heap item
+  int64_t expire_wall_ms = -1;   // the deadline as logged (-1: none)
 	// value
   uint32_t type = 0;
   // one of the following
@@ -567,8 +644,9 @@ static void entry_set_ttl(Entry *ent, int64_t ttl_ms) {
 
 static bool str2int(const std::string &s, int64_t &out) {
   char *endp = NULL;
+  errno = 0;
   out = strtoll(s.c_str(), &endp, 10);
-  return endp == s.c_str() + s.size();
+  return !s.empty() && errno != ERANGE && endp == s.c_str() + s.size();
 }
 
 // PEXPIREAT key abs_wall_ms   (abs_wall_ms < 0 removes the TTL)
@@ -587,6 +665,7 @@ static void do_expire_at(std::vector<std::string> &cmd, Buffer &out) {
   HNode *node = hm_lookup(&g_data.db, &key.node, &entry_eq);
   if (node) {
     Entry *ent = container_of(node, Entry, node);
+    ent -> expire_wall_ms = abs_ms < 0 ? -1 : abs_ms;
     if (abs_ms < 0) {
       entry_set_ttl(ent, -1);
     } else {
@@ -640,6 +719,11 @@ static void do_ttl(std::vector<std::string> &cmd, Buffer &out) {
 
   uint64_t expire_at = g_data.heap[ent -> heap_idx].val;
   uint64_t now_ms = get_monotonic_msec();
+  if (raft_on()) {
+    // the heap entry is pushed back while an expiry is being committed
+    expire_at = (uint64_t)ent -> expire_wall_ms;
+    now_ms = (uint64_t)get_wall_msec();
+  }
   return out_int(out, expire_at > now_ms ? (expire_at - now_ms) : 0);
 }
 
@@ -658,7 +742,7 @@ static void do_keys(std::vector<std::string> &, Buffer &out) {
 static bool str2dbl(const std::string &s, double &out) {
   char *endp = NULL;
   out = strtod(s.c_str(), &endp);
-  return endp == s.c_str() + s.size() && !isnan(out);
+  return !s.empty() && endp == s.c_str() + s.size() && !isnan(out);
 }
 
 // zadd zset score name
@@ -903,9 +987,37 @@ static void repl_become_follower(const std::string &host, int port) {
   g_repl.next_connect_ms = 0;
 }
 
+static std::string raft_leader_addr() {
+  for (const RaftPeer &p : g_raft.peers) {
+    if (p.id == g_raft.node->leader()) return p.client_addr;
+  }
+  return "";
+}
+
+// peers we have a working link to, judged by what we heard from them lately
+static size_t raft_live_peers() {
+  size_t n = 0;
+  uint64_t now = get_monotonic_msec();
+  for (const RaftPeer &p : g_raft.peers) {
+    if (p.heard_ms != 0 && now - p.heard_ms < 20ull * g_raft.tick_ms) n++;
+  }
+  return n;
+}
+
 // ROLE -> [role, leader "host:port" ("" on a leader), last_index, followers|link_up, last_error]
 static void do_role(std::vector<std::string> &, Buffer &out) {
   out_arr(out, 5);
+  if (raft_on()) {
+    raft::Role r = g_raft.node->role();
+    bool lead = r == raft::Role::Leader;
+    const char *name = lead ? "leader" : r == raft::Role::Follower ? "follower" : "candidate";
+    out_str(out, name, strlen(name));
+    std::string addr = lead ? std::string() : raft_leader_addr();
+    out_str(out, addr.data(), addr.size());
+    out_int(out, (int64_t)wal_last_index());
+    out_int(out, lead ? (int64_t)raft_live_peers() : (g_raft.node->leader() != 0 ? 1 : 0));
+    return out_str(out, "", 0);
+  }
   if (g_repl.role == ROLE_LEADER) {
     out_str(out, "leader", 6);
     out_str(out, "", 0);
@@ -923,6 +1035,9 @@ static void do_role(std::vector<std::string> &, Buffer &out) {
 
 // REPLICAOF no one | REPLICAOF <host> <port>
 static void do_replicaof(std::vector<std::string> &cmd, Buffer &out) {
+  if (raft_on()) {
+    return out_err(out, ERR_BAD_ARG, "replicaof is not available in Raft mode: leaders are elected");
+  }
   if (cmd[1] == "no" && cmd[2] == "one") {
     repl_become_leader();
     return out_str(out, "OK", 2);
@@ -1056,6 +1171,15 @@ static bool is_write_command(const std::vector<std::string> &cmd) {
   return !cmd.empty() && (is_mutating_name(cmd[0]) || cmd[0] == "pexpire");
 }
 
+static void count_command(size_t ci, const Buffer &out, size_t header_pos) {
+  g_m.cmd_total[ci]++;
+  if (out[header_pos + 4] == TAG_ERR) {
+    g_m.cmd_errors[ci]++;
+  }
+}
+
+static bool raft_try_request(Conn *conn, std::vector<std::string> &cmd, size_t frame_len);
+
 //process 1 request if there is enough data
 static bool try_one_request(Conn *conn) {
 	// try to parse the protocol: message header
@@ -1084,6 +1208,9 @@ static bool try_one_request(Conn *conn) {
 		conn -> want_close = true;
 		return false;          // want close
 	}
+  if (raft_on()) {
+    return raft_try_request(conn, cmd, 4 + (size_t)len);
+  }
   // replication traffic is not request/response: it never gets a normal reply
 	if (conn -> is_repl_down) {
 		handle_repl_down_cmd(conn, cmd);
@@ -1107,11 +1234,7 @@ static bool try_one_request(Conn *conn) {
 	g_cmd_hist.observe_ns(get_monotonic_nsec() - t0);
 	{
 		// cmd[0] is never stolen by a handler, so it is still the command name
-		size_t ci = cmd_index(cmd);
-		g_m.cmd_total[ci]++;
-		if (conn -> outgoing[header_pos + 4] == TAG_ERR) {
-			g_m.cmd_errors[ci]++;
-		}
+		count_command(cmd_index(cmd), conn -> outgoing, header_pos);
 	}
 	response_end(conn -> outgoing, header_pos);
 
@@ -1468,9 +1591,10 @@ static std::string render_metrics() {
   w.histogram("fluxdb_wal_fsync_duration_seconds", "Latency of WAL fdatasync calls.", wal_fsync_histogram());
 
   w.family("fluxdb_repl_is_leader", "1 if this node accepts writes, 0 if it is a follower.", "gauge");
-  w.sample("fluxdb_repl_is_leader", none, (uint64_t)(g_repl.role == ROLE_LEADER ? 1 : 0));
+  w.sample("fluxdb_repl_is_leader", none, (uint64_t)(is_leader() ? 1 : 0));
   w.family("fluxdb_repl_followers_connected", "Followers attached to this leader.", "gauge");
-  w.sample("fluxdb_repl_followers_connected", none, (uint64_t)g_repl.downstream.size());
+  w.sample("fluxdb_repl_followers_connected", none,
+           (uint64_t)(raft_on() ? (is_leader() ? raft_live_peers() : 0) : g_repl.downstream.size()));
   w.family("fluxdb_repl_follower_ack_index", "Last log index a follower reported applying (leader view).", "gauge");
   for (Conn *d : g_repl.downstream) {
     w.sample("fluxdb_repl_follower_ack_index", metrics_label("follower", d -> peer_id), d -> ack_index);
@@ -1484,9 +1608,10 @@ static std::string render_metrics() {
   w.family("fluxdb_repl_bytes_sent_total", "Log bytes streamed to followers.", "counter");
   w.sample("fluxdb_repl_bytes_sent_total", none, g_repl.bytes_sent);
   w.family("fluxdb_repl_link_up", "Follower: 1 if streaming from the leader.", "gauge");
-  w.sample("fluxdb_repl_link_up", none, (uint64_t)(g_repl.link_up ? 1 : 0));
+  w.sample("fluxdb_repl_link_up", none,
+           (uint64_t)(raft_on() ? (!is_leader() && g_raft.node->leader() != 0) : g_repl.link_up));
   w.family("fluxdb_repl_applied_index", "Last log index applied locally.", "gauge");
-  w.sample("fluxdb_repl_applied_index", none, wal_last_index());
+  w.sample("fluxdb_repl_applied_index", none, raft_on() ? g_raft.applied : wal_last_index());
   w.family("fluxdb_repl_leader_last_index", "Follower: leader's last index as of its latest heartbeat.", "gauge");
   w.sample("fluxdb_repl_leader_last_index", none, g_repl.leader_last_index);
   w.family("fluxdb_repl_lag_records", "Follower: records behind the leader (0 on a leader).", "gauge");
@@ -1499,6 +1624,19 @@ static std::string render_metrics() {
   w.sample("fluxdb_repl_apply_errors_total", none, g_repl.apply_errors);
   w.family("fluxdb_repl_link_resets_total", "Follower: established links to the leader that were lost.", "counter");
   w.sample("fluxdb_repl_link_resets_total", none, g_repl.link_resets);
+
+  if (raft_on()) {
+    w.family("fluxdb_raft_term", "Current Raft term.", "gauge");
+    w.sample("fluxdb_raft_term", none, g_raft.node->term());
+    w.family("fluxdb_raft_commit_index", "Highest log index known committed.", "gauge");
+    w.sample("fluxdb_raft_commit_index", none, g_raft.node->commit_index());
+    w.family("fluxdb_raft_applied_index", "Highest log index applied.", "gauge");
+    w.sample("fluxdb_raft_applied_index", none, g_raft.applied);
+    w.family("fluxdb_raft_leader_changes_total", "Times this node saw a new leader.", "counter");
+    w.sample("fluxdb_raft_leader_changes_total", none, g_raft.leader_changes);
+    w.family("fluxdb_raft_pending_writes", "Writes waiting to be committed.", "gauge");
+    w.sample("fluxdb_raft_pending_writes", none, (uint64_t)g_raft.writes.size());
+  }
 
   // standard process_* metrics (names match the Prometheus client convention)
   w.family("process_start_time_seconds", "Start time of the process, unix epoch seconds.", "gauge");
@@ -1593,10 +1731,15 @@ static void http_handle_read(Conn *conn) {
   return handle_write(conn);
 }
 
+static void raft_peer_read(Conn *conn);
+
 //application callback when the socket is readable
 static void handle_read(Conn *conn) {
 	if (conn -> is_http) {
 		return http_handle_read(conn);
+	}
+	if (conn -> is_raft_in || conn -> is_raft_out) {
+		return raft_peer_read(conn);
 	}
 	if (conn -> is_repl_up) {
 		return repl_up_handle_read(conn);
@@ -1631,6 +1774,11 @@ static void handle_read(Conn *conn) {
 
 	//parse requests and generate responses
 	while (try_one_request(conn)) {}        // looped
+	if (conn -> incoming.size() > 2 * k_max_msg) {
+		msg("too much pipelined input");
+		conn -> want_close = true;
+		return;
+	}
 
 	// a follower stream is not request/response: keep reading acks while we write
 	if (conn -> is_repl_down) {
@@ -1667,7 +1815,7 @@ static int32_t next_timer_ms() {
   }
   // TTL timers using a heap
   // (only a leader expires keys; a follower waits for the leader's `del`)
-  if (g_repl.role == ROLE_LEADER && !g_data.heap.empty() && g_data.heap[0].val < next_ms) {
+  if (is_leader() && !g_data.heap.empty() && g_data.heap[0].val < next_ms) {
     next_ms = g_data.heap[0].val;
   }
   // replication: heartbeats and reconnects need a tick about twice a second
@@ -1676,6 +1824,9 @@ static int32_t next_timer_ms() {
     if (due < next_ms) {
       next_ms = due;
     }
+  }
+  if (raft_on() && g_raft.next_tick_ms < next_ms) {
+    next_ms = g_raft.next_tick_ms;
   }
   // WAL fsync deadline. Without this, poll() could sleep forever with
   // un-fsynced data sitting in the page cache.
@@ -1719,8 +1870,18 @@ static void process_timers() {
   const size_t k_max_works = 2000;
   size_t nworks = 0;
   const std::vector<HeapItem> &heap = g_data.heap;
-  while (g_repl.role == ROLE_LEADER && !heap.empty() && heap[0].val < now_ms) {
+  while (is_leader() && !heap.empty() && heap[0].val < now_ms) {
     Entry *ent = container_of(heap[0].ref, Entry, heap_idx);
+    if (raft_on()) {
+      // Expiry has to be agreed like any write. It names the deadline, so it
+      // does nothing if the TTL was changed by a command ordered before it.
+      std::vector<std::string> cmd = {"!expire", ent -> key, std::to_string(ent -> expire_wall_ms)};
+      if (!g_raft.node->propose(raft_encode_cmd(cmd))) break;
+      g_data.heap[0].val = now_ms + 1000;          // retry later if it is lost
+      heap_update(g_data.heap.data(), 0, g_data.heap.size());
+      if (nworks++ >= k_max_works) break;
+      continue;
+    }
     HNode *node = hm_delete(&g_data.db, &ent -> node, &hnode_same);
     assert(node == &ent -> node);
     // Expiry is a state change, so it must be logged: otherwise replaying the
@@ -1744,6 +1905,375 @@ static void process_timers() {
   }
 }
 
+// ---- Raft: applying, replying, transport --------------------------------------
+
+static Conn *raft_find_conn(int fd, uint64_t id) {
+  if (fd < 0 || (size_t)fd >= g_data.fd2conn.size()) return NULL;
+  Conn *c = g_data.fd2conn[fd];
+  return (c && c -> id == id) ? c : NULL;
+}
+
+static void raft_reply_error(Conn *conn, size_t ci, uint32_t code, const std::string &why) {
+  size_t header = 0;
+  response_begin(conn -> outgoing, &header);
+  out_err(conn -> outgoing, code, why);
+  count_command(ci, conn -> outgoing, header);
+  response_end(conn -> outgoing, header);
+}
+
+// deliver the reply for an operation that was waiting; `body` is one value
+static void raft_finish(const PendingOp &op, bool is_write, const Buffer &body) {
+  g_cmd_hist.observe_ns(get_monotonic_nsec() - op.start_ns);
+  Conn *conn = raft_find_conn(op.fd, op.conn_id);
+  if (!conn) return;                       // the client left
+  size_t header = 0;
+  response_begin(conn -> outgoing, &header);
+  buf_append(conn -> outgoing, body.data(), body.size());
+  count_command(op.cmd_idx, conn -> outgoing, header);
+  response_end(conn -> outgoing, header);
+  if (is_write) conn -> pending_writes--; else conn -> pending_reads--;
+  g_raft.resume.push_back({op.fd, op.conn_id});
+}
+
+static void raft_apply_expire(const std::vector<std::string> &cmd) {
+  int64_t deadline = 0;
+  if (cmd.size() != 3 || !str2int(cmd[2], deadline)) return;
+  LookupKey key;
+  key.key = cmd[1];
+  key.node.hcode = str_hash((uint8_t *)key.key.data(), key.key.size());
+  HNode *node = hm_lookup(&g_data.db, &key.node, &entry_eq);
+  if (!node || container_of(node, Entry, node) -> expire_wall_ms != deadline) return;
+  hm_delete(&g_data.db, &key.node, &entry_eq);
+  g_m.expired_keys++;
+  entry_del(container_of(node, Entry, node));
+}
+
+static void raft_apply(const raft::Entry &e) {
+  assert(e.index == g_raft.applied + 1);
+  g_raft.applied = e.index;
+  Buffer out;
+  if (e.type == raft::ENTRY_CMD) {
+    std::vector<std::string> cmd;
+    if (!raft_decode_cmd(e.data, cmd)) die("undecodable raft log entry");
+    wal_suppress_append(true);             // it is in the log already
+    if (!cmd.empty() && cmd[0] == "!expire") {
+      raft_apply_expire(cmd);
+    } else {
+      do_request(cmd, out);
+    }
+    wal_suppress_append(false);
+  }
+  auto it = g_raft.writes.find(e.index);
+  if (it == g_raft.writes.end()) return;
+  if (g_raft.write_term != e.term) {       // another leader's entry took its place
+    out.clear();
+    out_err(out, ERR_UNAVAILABLE, "not executed: leadership changed; retry");
+  }
+  raft_finish(it -> second, true, out);
+  g_raft.writes.erase(it);
+}
+
+// Leadership lost or changed: nothing still pending can be promised any more.
+static void raft_fail_stale() {
+  bool lead = is_leader();
+  uint64_t term = g_raft.node->term();
+  Buffer out;
+  if (!g_raft.writes.empty() && (!lead || term != g_raft.write_term)) {
+    out_err(out, ERR_UNKNOWN_OUTCOME, "leadership lost: the write may or may not be applied");
+    for (auto &w : g_raft.writes) raft_finish(w.second, true, out);
+    g_raft.writes.clear();
+  }
+  if (!g_raft.reads.empty() && (!lead || term != g_raft.read_term)) {
+    out.clear();
+    out_err(out, ERR_UNAVAILABLE, "leadership lost: retry");
+    for (auto &r : g_raft.reads) raft_finish(r.second, false, out);
+    g_raft.reads.clear();
+  }
+}
+
+static int tcp_connect(const std::string &host, int port, bool &in_progress) {
+  struct addrinfo hints = {}, *res = NULL;
+  hints.ai_family = AF_INET;
+  hints.ai_socktype = SOCK_STREAM;
+  if (getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &res) != 0 || !res) return -1;
+  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0) {
+    freeaddrinfo(res);
+    return -1;
+  }
+  fd_set_nb(fd);
+  int rv = connect(fd, res -> ai_addr, res -> ai_addrlen);
+  int err = errno;
+  freeaddrinfo(res);
+  if (rv < 0 && err != EINPROGRESS) {
+    (void)close(fd);
+    return -1;
+  }
+  in_progress = rv < 0;
+  return fd;
+}
+
+static Conn *conn_register(int fd);
+static void handle_write(Conn *conn);
+static void buf_append_request(Buffer &out, const std::vector<std::string> &args);
+
+static void raft_open_link(RaftPeer &p) {
+  uint64_t now = get_monotonic_msec();
+  p.next_connect_ms = now + 100;
+  bool in_progress = false;
+  int fd = tcp_connect(p.host, p.port, in_progress);
+  if (fd < 0) return;
+  Conn *conn = conn_register(fd);
+  dlist_detach(&conn -> idle_node);
+  dlist_init(&conn -> idle_node);
+  conn -> is_raft_out = true;
+  conn -> raft_peer = p.id;
+  conn -> connecting = in_progress;
+  conn -> want_write = true;
+  conn -> want_read = !in_progress;
+  buf_append_request(conn -> outgoing, {"rafthello", std::to_string(g_raft.id), g_raft.advertise});
+  p.out = conn;
+  p.connected_ms = now;
+}
+
+// Messages may be dropped at any time (Raft retries), never reordered within a link.
+static void raft_send(const raft::Message &m) {
+  for (RaftPeer &p : g_raft.peers) {
+    if (p.id != m.to) continue;
+    uint64_t now = get_monotonic_msec();
+    // a silently dead connection (peer moved, cable pulled): dial again
+    if (p.out && now - p.connected_ms > 3000 && now - p.heard_ms > 3000) conn_destroy(p.out);
+    if (!p.out && now >= p.next_connect_ms) raft_open_link(p);
+    Conn *c = p.out;
+    if (!c || c -> outgoing.size() > (8u << 20)) return;
+    buf_append_request(c -> outgoing, {"raft", raft_encode_msg(m)});
+    c -> want_write = true;
+    if (!c -> connecting) {
+      handle_write(c);
+      if (c -> want_close) conn_destroy(c);
+    }
+    return;
+  }
+}
+
+static void raft_finish_connect(Conn *conn) {
+  int err = 0;
+  socklen_t len = sizeof(err);
+  if (getsockopt(conn -> fd, SOL_SOCKET, SO_ERROR, &err, &len) != 0 || err != 0) {
+    conn -> want_close = true;
+    return;
+  }
+  conn -> connecting = false;
+  conn -> want_read = true;                // only to notice the peer closing
+  handle_write(conn);
+}
+
+static void raft_peer_read(Conn *conn) {
+  uint8_t buf[64 * 1024];
+  ssize_t rv = read(conn -> fd, buf, sizeof(buf));
+  if (rv < 0 && errno == EAGAIN) return;
+  if (rv <= 0 || conn -> is_raft_out) {    // peers never write on our outgoing link
+    conn -> want_close = true;
+    return;
+  }
+  buf_append(conn -> incoming, buf, (size_t)rv);
+  size_t pos = 0;
+  while (conn -> incoming.size() - pos >= 4) {
+    uint32_t len = 0;
+    memcpy(&len, conn -> incoming.data() + pos, 4);
+    if (len > k_max_frame) {
+      conn -> want_close = true;
+      return;
+    }
+    if (conn -> incoming.size() - pos < 4 + (size_t)len) break;
+    std::vector<std::string> cmd;
+    bool ok = parse_req(conn -> incoming.data() + pos + 4, len, cmd) == 0;
+    pos += 4 + (size_t)len;
+    uint64_t from = 0;
+    if (ok && cmd.size() == 3 && cmd[0] == "rafthello" && parse_u64(cmd[1], from)) {
+      ok = false;
+      for (RaftPeer &p : g_raft.peers) {
+        if (p.id != from) continue;
+        conn -> raft_peer = p.id;
+        p.client_addr = cmd[2];
+        ok = true;
+      }
+    } else if (ok && cmd.size() == 2 && cmd[0] == "raft") {
+      raft::Message m;
+      ok = conn -> raft_peer != 0 && raft_decode_msg(cmd[1], m) &&
+           m.from == conn -> raft_peer && m.to == g_raft.id;
+      if (ok) {
+        for (RaftPeer &p : g_raft.peers) {
+          if (p.id == m.from) p.heard_ms = get_monotonic_msec();
+        }
+        g_raft.node->step(m);
+      }
+    } else {
+      ok = false;
+    }
+    if (!ok) {
+      msg("bad raft peer message");
+      conn -> want_close = true;
+      return;
+    }
+  }
+  buf_consume(conn -> incoming, pos);
+}
+
+static bool is_read_command(const std::vector<std::string> &cmd) {
+  if (cmd.empty()) return false;
+  const std::string &n = cmd[0];
+  return (n == "keys" && cmd.size() == 1) || ((n == "get" || n == "pttl") && cmd.size() == 2) ||
+         (n == "zscore" && cmd.size() == 3) || (n == "zquery" && cmd.size() == 6);
+}
+
+// refuse what could never apply, so junk does not enter the replicated log
+static bool raft_check_write(const std::vector<std::string> &cmd, Buffer &err) {
+  const std::string &n = cmd[0];
+  size_t want = n == "del" ? 2 : n == "zadd" ? 4 : 3;
+  int64_t i = 0;
+  double d = 0;
+  if (cmd.size() != want) out_err(err, ERR_UNKNOWN, "unknown command.");
+  else if (n == "pexpireat" && !str2int(cmd[2], i)) out_err(err, ERR_BAD_ARG, "expect int64");
+  else if (n == "zadd" && !str2dbl(cmd[2], d)) out_err(err, ERR_BAD_ARG, "expect float");
+  else return true;
+  return false;
+}
+
+// Raft mode request handling. Replies must leave in request order, so writes may
+// be pipelined behind writes and reads behind reads, but anything else waits.
+// Returns false to leave the request buffered until earlier replies are out.
+static bool raft_try_request(Conn *conn, std::vector<std::string> &cmd, size_t frame_len) {
+  bool busy = conn -> pending_writes != 0 || conn -> pending_reads != 0;
+  bool write = is_write_command(cmd), read_only = is_read_command(cmd);
+  size_t ci = cmd_index(cmd);
+  uint64_t t0 = get_monotonic_nsec();
+  PendingOp op;
+  op.fd = conn -> fd;
+  op.conn_id = conn -> id;
+  op.cmd_idx = ci;
+  op.start_ns = t0;
+
+  if ((write || read_only) && !is_leader()) {
+    if (busy) return false;
+    std::string addr = raft_leader_addr();
+    raft_reply_error(conn, ci, ERR_NOT_LEADER, addr.empty() ? std::string("not the leader; no leader known")
+                                                            : "not the leader; writes go to " + addr);
+  } else if (write) {
+    if (conn -> pending_reads != 0) return false;
+    Buffer err;
+    // the leader fixes relative TTLs before proposing, so replicas agree
+    if (!normalize_command(cmd, err) || !raft_check_write(cmd, err)) {
+      if (busy) return false;
+      size_t header = 0;
+      response_begin(conn -> outgoing, &header);
+      buf_append(conn -> outgoing, err.data(), err.size());
+      count_command(ci, conn -> outgoing, header);
+      response_end(conn -> outgoing, header);
+    } else {
+      uint64_t index = g_raft.node->propose(raft_encode_cmd(cmd));
+      assert(index != 0);
+      // ops of an older term were failed by raft_fail_stale() before we got here
+      g_raft.write_term = g_raft.node->term();
+      g_raft.writes[index] = op;
+      conn -> pending_writes++;
+    }
+  } else if (read_only) {
+    if (conn -> pending_writes != 0) return false;
+    uint64_t ctx = ++g_raft.next_ctx;
+    op.cmd = cmd;
+    if (g_raft.node->read_index(ctx)) {
+      g_raft.read_term = g_raft.node->term();
+      g_raft.reads[ctx] = op;
+      conn -> pending_reads++;
+    } else {
+      if (busy) return false;
+      raft_reply_error(conn, ci, ERR_UNAVAILABLE, "leader is not ready yet: retry");
+    }
+  } else {
+    if (busy) return false;
+    size_t header = 0;
+    response_begin(conn -> outgoing, &header);
+    if (!cmd.empty() && cmd[0] == "replicate") {
+      out_err(conn -> outgoing, ERR_BAD_ARG, "async replication is off in Raft mode");
+    } else {
+      do_request(cmd, conn -> outgoing);     // role, replicaof, unknown
+    }
+    count_command(ci, conn -> outgoing, header);
+    response_end(conn -> outgoing, header);
+  }
+  buf_consume(conn -> incoming, frame_len);
+  return true;
+}
+
+// Carry out everything the Raft core asks for, in the order it requires:
+// make state durable, then send, then apply and answer.
+static void raft_drain() {
+  if (!raft_on()) return;
+  raft::Node &node = *g_raft.node;
+  for (;;) {
+    // before the core can lead again in a new term, settle the old term's ops
+    raft_fail_stale();
+    while (node.has_ready()) {
+      raft::Ready rd = node.take_ready();
+      if (rd.save_hard_state) raft_meta_save(g_raft.dir, g_raft.id, rd.hard_state);
+      if (!rd.entries.empty()) {
+        uint64_t first = rd.entries[0].index;
+        if (first <= wal_last_index() && !wal_truncate_from(first)) die("cannot truncate the log");
+        for (const raft::Entry &e : rd.entries) {
+          std::vector<std::string> cmd;
+          if (e.type == raft::ENTRY_CMD && !raft_decode_cmd(e.data, cmd)) die("undecodable entry");
+          if (wal_append(cmd, e.term, e.type) != e.index) die("raft log and WAL disagree");
+        }
+        wal_sync_point();                    // durable before any message leaves
+      }
+      for (const raft::Message &m : rd.messages) raft_send(m);
+      for (const raft::Entry &e : rd.committed) raft_apply(e);
+      for (const raft::ReadState &r : rd.reads) {
+        auto it = g_raft.reads.find(r.ctx);
+        if (it == g_raft.reads.end()) continue;
+        Buffer out;
+        do_request(it -> second.cmd, out);
+        raft_finish(it -> second, false, out);
+        g_raft.reads.erase(it);
+      }
+      node.advance();
+      raft_fail_stale();
+    }
+    if (node.leader() != g_raft.last_leader) {
+      g_raft.last_leader = node.leader();
+      if (node.leader() != 0) g_raft.leader_changes++;
+      fprintf(stderr, "[raft] term %llu: leader is %u%s\n", (unsigned long long)node.term(),
+              node.leader(), node.leader() == g_raft.id ? " (this node)" : "");
+    }
+    if (g_raft.resume.empty()) break;
+    // connections that were waiting may have more requests buffered
+    std::vector<std::pair<int, uint64_t>> resume;
+    resume.swap(g_raft.resume);
+    std::sort(resume.begin(), resume.end());
+    resume.erase(std::unique(resume.begin(), resume.end()), resume.end());
+    for (const auto &r : resume) {
+      Conn *conn = raft_find_conn(r.first, r.second);
+      if (!conn) continue;
+      while (!conn -> want_close && try_one_request(conn)) {}
+      if (!conn -> outgoing.empty()) {
+        conn -> want_write = true;
+        handle_write(conn);
+      }
+      if (conn -> want_close) conn_destroy(conn);
+    }
+  }
+}
+
+static void raft_tick() {
+  if (!raft_on()) return;
+  uint64_t now = get_monotonic_msec();
+  if (now < g_raft.next_tick_ms) return;
+  g_raft.node->tick();                       // at most one: a stall must not burst
+  g_raft.next_tick_ms += g_raft.tick_ms;
+  if (g_raft.next_tick_ms <= now) g_raft.next_tick_ms = now + g_raft.tick_ms;
+}
+
 static void wal_replay_handler(const WalRecord &rec) {
   if (rec.type != WAL_REC_CMD) {
     return;
@@ -1761,12 +2291,19 @@ struct Config {
   WalFsync fsync = WAL_FSYNC_EVERYSEC;
   std::string replicaof;        // "host:port": start as a follower of that leader
   std::string node_id;          // name this node reports to its leader (default: hostname)
+  bool fsync_set = false;
+  std::string raft_id;          // Raft mode when set, with raft_peers
+  std::string raft_peers;       // "1=host:port,2=host:port,..." including this node
+  std::string advertise;        // client address given out in redirects
+  std::string raft_tick_ms = "100";
 };
 
 static void usage(const char *prog) {
   fprintf(stderr,
     "usage: %s [--port N] [--metrics-port N] [--data-dir DIR] [--fsync always|everysec|no]\n"
     "          [--replicaof HOST:PORT] [--node-id NAME]\n"
+    "          [--raft-id N --raft-peers 1=HOST:PORT,2=HOST:PORT,... [--advertise HOST:PORT]\n"
+    "           [--raft-tick-ms N]]     (Raft mode; fsync defaults to always)\n"
     "  env fallbacks: FLUX_PORT, FLUX_METRICS_PORT, FLUX_DATA_DIR, FLUX_FSYNC, FLUX_REPLICAOF, FLUX_NODE_ID\n"
     "  defaults: --port 1234 --metrics-port 9100 (0 = off) --data-dir . --fsync everysec\n", prog);
 }
@@ -1802,7 +2339,12 @@ static Config parse_config(int argc, char **argv) {
   }
   if (const char *v = getenv("FLUX_FSYNC")) {
     if (!parse_fsync(v, cfg.fsync)) { fprintf(stderr, "bad FLUX_FSYNC: %s\n", v); exit(2); }
+    cfg.fsync_set = true;
   }
+  if (const char *v = getenv("FLUX_RAFT_ID")) cfg.raft_id = v;
+  if (const char *v = getenv("FLUX_RAFT_PEERS")) cfg.raft_peers = v;
+  if (const char *v = getenv("FLUX_ADVERTISE")) cfg.advertise = v;
+  if (const char *v = getenv("FLUX_RAFT_TICK_MS")) cfg.raft_tick_ms = v;
   if (const char *v = getenv("FLUX_REPLICAOF")) {
     cfg.replicaof = v;
   }
@@ -1821,12 +2363,21 @@ static Config parse_config(int argc, char **argv) {
       if (!parse_port(argv[++i], cfg.metrics_port, 0)) { fprintf(stderr, "bad --metrics-port: %s\n", argv[i]); exit(2); }
     } else if (a == "--replicaof" && has_val) {
       cfg.replicaof = argv[++i];
+    } else if (a == "--raft-id" && has_val) {
+      cfg.raft_id = argv[++i];
+    } else if (a == "--raft-peers" && has_val) {
+      cfg.raft_peers = argv[++i];
+    } else if (a == "--advertise" && has_val) {
+      cfg.advertise = argv[++i];
+    } else if (a == "--raft-tick-ms" && has_val) {
+      cfg.raft_tick_ms = argv[++i];
     } else if (a == "--node-id" && has_val) {
       cfg.node_id = argv[++i];
     } else if (a == "--data-dir" && has_val) {
       cfg.data_dir = argv[++i];
     } else if (a == "--fsync" && has_val) {
       if (!parse_fsync(argv[++i], cfg.fsync)) { fprintf(stderr, "bad --fsync: %s\n", argv[i]); exit(2); }
+      cfg.fsync_set = true;
     } else {
       usage(argv[0]);
       exit(2);
@@ -1867,13 +2418,94 @@ static int make_listener(int port) {
   addr.sin_port = htons((uint16_t)port);
   addr.sin_addr.s_addr = htonl(INADDR_ANY);
   if (bind(fd, (const struct sockaddr *)&addr, sizeof(addr))) {
-    die("bind() metrics port");
+    die("bind()");
   }
   fd_set_nb(fd);
   if (listen(fd, SOMAXCONN)) {
-    die("listen() metrics port");
+    die("listen()");
   }
   return fd;
+}
+
+static void raft_config_error(const char *fmt, ...) __attribute__((format(printf, 1, 2), noreturn));
+static void raft_config_error(const char *fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  vfprintf(stderr, fmt, ap);
+  va_end(ap);
+  fputc('\n', stderr);
+  exit(2);
+}
+
+// Validate the flags, recover the log and term, and create the Raft node.
+// Returns the port to listen on for peers.
+static int raft_start(const Config &cfg) {
+  uint64_t id = 0, tick = 0;
+  if (!parse_u64(cfg.raft_id, id) || id < 1 || id > 1000000) raft_config_error("bad --raft-id");
+  if (!parse_u64(cfg.raft_tick_ms, tick) || tick < 10 || tick > 10000) raft_config_error("bad --raft-tick-ms");
+  if (!cfg.replicaof.empty()) raft_config_error("--replicaof cannot be used in Raft mode");
+  raft::Config rc;
+  rc.id = (raft::NodeId)id;
+  int my_port = 0;
+  for (size_t pos = 0; pos <= cfg.raft_peers.size();) {
+    size_t comma = cfg.raft_peers.find(',', pos);
+    if (comma == std::string::npos) comma = cfg.raft_peers.size();
+    std::string item = cfg.raft_peers.substr(pos, comma - pos);
+    pos = comma + 1;
+    size_t eq = item.find('='), colon = item.rfind(':');
+    uint64_t pid = 0;
+    RaftPeer p;
+    if (eq == std::string::npos || colon == std::string::npos || colon < eq + 2 ||
+        !parse_u64(item.substr(0, eq), pid) || pid < 1 || pid > 1000000 ||
+        !parse_port(item.substr(colon + 1), p.port)) {
+      raft_config_error("bad --raft-peers entry '%s' (want ID=HOST:PORT)", item.c_str());
+    }
+    for (raft::NodeId other : rc.peers) {
+      if (other == pid) raft_config_error("duplicate id in --raft-peers");
+    }
+    rc.peers.push_back((raft::NodeId)pid);
+    p.id = (raft::NodeId)pid;
+    p.host = item.substr(eq + 1, colon - eq - 1);
+    if (pid == id) my_port = p.port; else g_raft.peers.push_back(p);
+  }
+  if (my_port == 0) raft_config_error("--raft-peers must include this node's --raft-id");
+
+  g_raft.id = rc.id;
+  g_raft.dir = cfg.data_dir;
+  g_raft.tick_ms = (uint32_t)tick;
+  g_raft.advertise = cfg.advertise.empty() ? "127.0.0.1:" + std::to_string(cfg.port) : cfg.advertise;
+
+  raft::HardState hs;
+  raft::NodeId owner = 0;
+  RaftMetaStatus meta = raft_meta_load(cfg.data_dir, &owner, &hs);
+  if (meta == RAFT_META_BAD) raft_config_error("%s/raft.meta is unreadable; refusing to start", cfg.data_dir.c_str());
+  if (meta == RAFT_META_OK && owner != rc.id) raft_config_error("this data directory belongs to raft id %u", owner);
+
+  WalFsync mode = cfg.fsync_set ? cfg.fsync : WAL_FSYNC_ALWAYS;
+  if (mode != WAL_FSYNC_ALWAYS) {
+    fprintf(stderr, "[raft] WARNING: without --fsync always, a power loss can lose committed writes\n");
+  }
+  std::vector<raft::Entry> log;
+  std::string wal_path = cfg.data_dir + "/wal.log";
+  wal_open(wal_path.c_str(), mode, [&](const WalRecord &r) {
+    raft::Entry e;                           // loaded, NOT applied: not known committed yet
+    e.index = r.index;
+    e.term = r.term;
+    e.type = r.type;
+    if (r.type == WAL_REC_CMD) e.data = raft_encode_cmd(r.cmd);
+    log.push_back(e);
+  });
+  if (meta == RAFT_META_MISSING) {
+    if (!log.empty()) {
+      raft_config_error("%s holds a non-Raft log; start the Raft cluster on empty data directories",
+                        cfg.data_dir.c_str());
+    }
+    raft_meta_save(cfg.data_dir, rc.id, hs);
+  }
+  rc.seed = get_monotonic_nsec() ^ ((uint64_t)getpid() << 32) ^ rc.id;
+  g_raft.node = new raft::Node(rc, hs, log);
+  g_raft.next_tick_ms = get_monotonic_msec() + g_raft.tick_ms;
+  return my_port;
 }
 
 int main(int argc, char **argv) {
@@ -1902,7 +2534,20 @@ int main(int argc, char **argv) {
   // write-ahead log: recover state before accepting any client
   ensure_dir(cfg.data_dir);
   std::string wal_path = cfg.data_dir + "/wal.log";
-  wal_open(wal_path.c_str(), cfg.fsync, &wal_replay_handler);
+  int raft_port = 0;
+  if (!cfg.raft_id.empty() || !cfg.raft_peers.empty()) {
+    raft_port = raft_start(cfg);
+  } else {
+    raft::HardState hs;
+    raft::NodeId owner = 0;
+    if (raft_meta_load(cfg.data_dir, &owner, &hs) != RAFT_META_MISSING) {
+      // its log may hold entries that were never committed
+      fprintf(stderr, "%s belongs to a Raft node; start it with --raft-id and --raft-peers\n",
+              cfg.data_dir.c_str());
+      return 2;
+    }
+    wal_open(wal_path.c_str(), cfg.fsync, &wal_replay_handler);
+  }
 
   // replication role
   if (cfg.node_id.empty()) {
@@ -1955,11 +2600,12 @@ int main(int argc, char **argv) {
 
 	// optional metrics/health listener
 	int metrics_fd = (cfg.metrics_port != 0) ? make_listener(cfg.metrics_port) : -1;
-	const size_t nlisten = (metrics_fd >= 0) ? 2 : 1;
+	int raft_fd = raft_on() ? make_listener(raft_port) : -1;
+	const size_t nlisten = 1 + (metrics_fd >= 0 ? 1 : 0) + (raft_fd >= 0 ? 1 : 0);
 	g_ready = true;
 	fprintf(stderr, "[flux] listening on :%d, metrics on :%d, fsync=%s, role=%s, node=%s\n", cfg.port,
 	        cfg.metrics_port, fsync_mode_name(wal_mode()),
-	        g_repl.role == ROLE_LEADER ? "leader" : "follower", g_repl.node_id.c_str());
+	        raft_on() ? "raft" : g_repl.role == ROLE_LEADER ? "leader" : "follower", g_repl.node_id.c_str());
 
 	// the event loop
 	std::vector<struct pollfd> poll_args;
@@ -1972,6 +2618,10 @@ int main(int argc, char **argv) {
 		if (metrics_fd >= 0) {
 			struct pollfd mfd = {metrics_fd, POLLIN, 0};
 			poll_args.push_back(mfd);
+		}
+		if (raft_fd >= 0) {
+			struct pollfd rfd = {raft_fd, POLLIN, 0};
+			poll_args.push_back(rfd);
 		}
 		// rest will be connection sockets
 		for (Conn *conn : g_data.fd2conn) {
@@ -2012,6 +2662,9 @@ int main(int argc, char **argv) {
 		if (metrics_fd >= 0 && poll_args[1].revents) {
       handle_accept(metrics_fd, true);
     }
+		if (raft_fd >= 0 && poll_args[nlisten - 1].revents) {
+      handle_accept(raft_fd, false, true);
+    }
 
 		//handle connection sockets
 		for (size_t i = nlisten; i < poll_args.size(); ++i) {
@@ -2026,17 +2679,21 @@ int main(int argc, char **argv) {
 
       // update the idle timer by moving conn to the end of the list
       conn -> last_active_ms = get_monotonic_msec();
-      dlist_detach(&conn -> idle_node);
-      dlist_insert_before(&g_data.idle_list, &conn -> idle_node);
+      if (!conn -> is_raft_in && !conn -> is_raft_out) {
+        dlist_detach(&conn -> idle_node);
+        dlist_insert_before(&g_data.idle_list, &conn -> idle_node);
+      }
 
       // handle IO
 			if (ready & POLLIN) {
 				assert(conn -> want_read);
 				handle_read(conn);      // application logic
 			}
-			if (ready & POLLOUT) {
-				assert(conn -> want_write);
-				if (conn -> connecting) {
+			// handle_read() may already have written everything out
+			if ((ready & POLLOUT) && conn -> want_write && !conn -> want_close) {
+				if (conn -> connecting && conn -> is_raft_out) {
+					raft_finish_connect(conn);
+				} else if (conn -> connecting) {
 					repl_finish_connect(conn);
 				} else {
 					handle_write(conn);      // application logic
@@ -2050,8 +2707,12 @@ int main(int argc, char **argv) {
 		}    // for each application socket
 
 
+    // Raft: advance time, then handle expiry, then persist / send / apply
+    raft_tick();
+
     // handle timers
     process_timers();
+    raft_drain();
 
     // flush anything logged by the timers (e.g. expiry deletes)
     wal_sync_point();

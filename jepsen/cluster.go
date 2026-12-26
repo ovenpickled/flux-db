@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -20,6 +21,7 @@ type Node struct {
 	DataDir string
 	LogPath string
 	Fsync   string
+	Extra   []string // additional server flags
 
 	cmd    *exec.Cmd
 	exited chan struct{}
@@ -65,6 +67,7 @@ func (n *Node) Start(replicaof string) error {
 	if replicaof != "" {
 		args = append(args, "--replicaof", replicaof)
 	}
+	args = append(args, n.Extra...)
 	cmd := exec.Command(n.Bin, args...)
 	cmd.Stdout, cmd.Stderr = logf, logf
 	if err := cmd.Start(); err != nil {
@@ -101,6 +104,19 @@ func (n *Node) Kill() {
 	}
 	_ = n.cmd.Process.Kill()
 	<-n.exited
+}
+
+// Pause freezes the process (SIGSTOP), like a long stall or a VM migration; Resume wakes it.
+func (n *Node) Pause() {
+	if n.Running() {
+		_ = n.cmd.Process.Signal(syscall.SIGSTOP)
+	}
+}
+
+func (n *Node) Resume() {
+	if n.Running() {
+		_ = n.cmd.Process.Signal(syscall.SIGCONT)
+	}
 }
 
 // Stop asks for a clean shutdown (SIGTERM) and falls back to kill after 5 seconds.
@@ -152,6 +168,8 @@ type Cluster struct {
 	Nodes   []*Node
 	Proxies []*Proxy // Proxies[i] is the link into node i (nil for node 0)
 	leader  atomic.Int32
+	Raft    bool
+	links   [][]*Proxy // Raft: links[i][j] carries node i's messages to node j
 	Logf    func(format string, a ...any)
 }
 
@@ -170,7 +188,106 @@ func NewCluster(bin, dir string, nodes int, fsync string, logf func(string, ...a
 	return c, nil
 }
 
+// NewRaftCluster wires every ordered pair of nodes through its own Proxy, so any set of
+// links can be cut. Clients talk to the nodes directly: a partitioned node is still
+// reachable by clients, which is exactly when a stale leader could do harm.
+func NewRaftCluster(bin, dir string, nodes int, logf func(string, ...any)) (*Cluster, error) {
+	c, err := NewCluster(bin, dir, nodes, "always", logf)
+	if err != nil {
+		return nil, err
+	}
+	c.Raft = true
+	raftAddr := make([]string, nodes)
+	for i := range raftAddr {
+		port, err := freePort()
+		if err != nil {
+			return nil, err
+		}
+		raftAddr[i] = fmt.Sprintf("127.0.0.1:%d", port)
+	}
+	c.links = make([][]*Proxy, nodes)
+	for i := range c.links {
+		c.links[i] = make([]*Proxy, nodes)
+		var peers []string
+		for j := range c.links[i] {
+			addr := raftAddr[j]
+			if i != j {
+				p, err := NewProxy(raftAddr[j])
+				if err != nil {
+					c.Shutdown()
+					return nil, err
+				}
+				c.links[i][j] = p
+				addr = p.Addr()
+			}
+			peers = append(peers, fmt.Sprintf("%d=%s", j+1, addr))
+		}
+		c.Nodes[i].Extra = []string{"--raft-id", strconv.Itoa(i + 1), "--raft-peers", strings.Join(peers, ","),
+			"--advertise", c.Nodes[i].Addr(), "--raft-tick-ms", "50"}
+	}
+	return c, nil
+}
+
+// FindLeader returns the running, non-excluded node that reports itself leader, or -1.
+func (c *Cluster) FindLeader(timeout time.Duration, exclude int) int {
+	deadline := time.Now().Add(timeout)
+	for {
+		for i, n := range c.Nodes {
+			if i == exclude || !n.Running() {
+				continue
+			}
+			if r, err := n.Role(); err == nil && r.Role == "leader" {
+				return i
+			}
+		}
+		if !time.Now().Before(deadline) {
+			return -1
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+}
+
+// Isolate cuts every Raft link to and from node i.
+func (c *Cluster) Isolate(i int) {
+	for j := range c.Nodes {
+		if j != i {
+			c.links[i][j].Block()
+			c.links[j][i].Block()
+		}
+	}
+}
+
+func (c *Cluster) allLinks() []*Proxy {
+	var out []*Proxy
+	for _, p := range c.Proxies {
+		if p != nil {
+			out = append(out, p)
+		}
+	}
+	for _, row := range c.links {
+		for _, p := range row {
+			if p != nil {
+				out = append(out, p)
+			}
+		}
+	}
+	return out
+}
+
 func (c *Cluster) Start() error {
+	if c.Raft {
+		for _, n := range c.Nodes {
+			if err := n.Start(""); err != nil {
+				return err
+			}
+		}
+		i := c.FindLeader(15*time.Second, -1)
+		if i < 0 {
+			return fmt.Errorf("no leader was elected")
+		}
+		c.leader.Store(int32(i))
+		return nil
+	}
 	if err := c.Nodes[0].Start(""); err != nil {
 		return err
 	}
@@ -237,32 +354,24 @@ func (c *Cluster) Follow(i int) error {
 }
 
 func (c *Cluster) BlockLinks() {
-	for _, p := range c.Proxies {
-		if p != nil {
-			p.Block()
-		}
+	for _, p := range c.allLinks() {
+		p.Block()
 	}
 }
 func (c *Cluster) UnblockLinks() {
-	for _, p := range c.Proxies {
-		if p != nil {
-			p.Unblock()
-		}
+	for _, p := range c.allLinks() {
+		p.Unblock()
 	}
 }
 func (c *Cluster) SetLinkDelay(d time.Duration) {
-	for _, p := range c.Proxies {
-		if p != nil {
-			p.SetDelay(d)
-		}
+	for _, p := range c.allLinks() {
+		p.SetDelay(d)
 	}
 }
 
 func (c *Cluster) Shutdown() {
-	for _, p := range c.Proxies {
-		if p != nil {
-			p.Close()
-		}
+	for _, p := range c.allLinks() {
+		p.Close()
 	}
 	for _, n := range c.Nodes {
 		n.Stop()
