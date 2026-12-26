@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"strings"
@@ -32,10 +33,14 @@ type Outcome struct {
 	LogPath  string
 	Attempt  int
 	Notes    []string
+	Problems []string // failures other than the linearizability verdict
 }
 
 // Met reports whether the checker said what the scenario expected.
 func (o *Outcome) Met() bool {
+	if len(o.Problems) > 0 {
+		return false
+	}
 	if o.Scenario.Expect == "violation" {
 		return o.Verdict.Result == "Illegal"
 	}
@@ -112,7 +117,12 @@ func runOnce(parent context.Context, sc Scenario, cfg Config, seed int64, attemp
 	}
 
 	nodes := sc.Nodes
-	cl, err := NewCluster(cfg.ServerBin, dir, nodes, cfg.Fsync, logf)
+	var cl *Cluster
+	if sc.Raft {
+		cl, err = NewRaftCluster(cfg.ServerBin, dir, nodes, logf)
+	} else {
+		cl, err = NewCluster(cfg.ServerBin, dir, nodes, cfg.Fsync, logf)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -150,7 +160,8 @@ func runOnce(parent context.Context, sc Scenario, cfg Config, seed int64, attemp
 			c.Run(runCtx, keys, 4*time.Millisecond)
 		}()
 	}
-	run := &Run{C: cl, Rec: rec, Ctx: runCtx, start: time.Now(), Logf: func(f string, a ...any) { logf(f, a...) }}
+	run := &Run{C: cl, Rec: rec, Ctx: runCtx, Rng: rand.New(rand.NewSource(seed)), Keys: keys, start: time.Now(),
+		Logf: func(f string, a ...any) { logf(f, a...) }}
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -162,8 +173,14 @@ func runOnce(parent context.Context, sc Scenario, cfg Config, seed int64, attemp
 	cl.UnblockLinks()
 	cl.SetLinkDelay(0)
 	time.Sleep(300 * time.Millisecond)
-	logf("workload over; final reads from the leader %s", cl.Leader().Name)
-	NewClient(900, cl, rec, seed, cl.LeaderAddr).FinalReads(keys)
+	logf("workload over; final reads from the leader")
+	final := NewClient(900, cl, rec, seed, cl.LeaderAddr)
+	if sc.Raft && !final.WriteUntilAcked(keys[0], 10*time.Second) {
+		run.Fail("no write could be committed after all faults healed")
+	}
+	if unread := final.FinalReads(keys); len(unread) > 0 {
+		run.Fail("final reads failed for %s", strings.Join(unread, ", "))
+	}
 
 	history := rec.Finish()
 	logf("checking %d operations", len(history))
@@ -192,5 +209,5 @@ func runOnce(parent context.Context, sc Scenario, cfg Config, seed int64, attemp
 		timeline = ""
 	}
 	return &Outcome{Scenario: sc, Verdict: verdict, Stats: rec.Stats, Ops: len(history),
-		Timeline: timeline, LogPath: logPath, Attempt: attempt, Notes: run.Notes()}, nil
+		Timeline: timeline, LogPath: logPath, Attempt: attempt, Notes: run.Notes(), Problems: run.Problems()}, nil
 }

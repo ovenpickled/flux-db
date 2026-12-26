@@ -440,6 +440,44 @@ static void test_suppress_append() {
   assert(got.size() == 1 && got[0][1] == "yes");
 }
 
+static void test_bad_length_mid_file_is_fatal() {
+  std::string path = new_path();
+  write_sample(path, {{"set", "a", "1"}, {"set", "b", "2"}, {"set", "c", "3"}}, WAL_FSYNC_NO);
+  std::string data = slurp(path);
+  data[8 + 2] ^= 1;                     // first record now claims to run past EOF
+  spit(path, data);
+  WalScan s;
+  replay_all(path, &s);
+  assert(s.corrupt);
+}
+
+static void test_zero_filled_tail_is_torn() {
+  std::string path = new_path();
+  write_sample(path, {{"set", "a", "1"}}, WAL_FSYNC_NO);
+  spit(path, slurp(path) + std::string(4096, '\0'));
+  WalScan s;
+  assert(replay_all(path, &s).size() == 1);
+  assert(!s.corrupt && s.torn_tail);
+}
+
+static void test_truncate_suffix_then_append() {
+  std::string path = new_path();
+  wal_open(path.c_str(), WAL_FSYNC_NO, nullptr);
+  for (int i = 1; i <= 400; ++i) wal_append({"set", "k", std::to_string(i)}, 1);
+  assert(wal_truncate_from(200));
+  assert(wal_last_index() == 199);
+  assert(!wal_truncate_from(202));
+  assert(wal_append({"set", "k", "new"}, 2) == 200);
+  wal_append({}, 2, WAL_REC_NOOP);
+  wal_sync_point();
+  WalCursor cur;
+  assert(wal_cursor_open(201, cur));
+  wal_close();
+  WalScan s;
+  std::vector<Cmd> got = replay_all(path, &s);
+  assert(!s.corrupt && got.size() == 201 && got[199][2] == "new" && got[200].empty());
+}
+
 int main() {
   char tmpl[] = "/tmp/fluxwal.XXXXXX";
   assert(mkdtemp(tmpl));
@@ -464,6 +502,9 @@ int main() {
   test_append_raw_gives_byte_identical_logs();
   test_append_raw_rejects_bad_input();
   test_suppress_append();
+  test_bad_length_mid_file_is_fatal();
+  test_zero_filled_tail_is_torn();
+  test_truncate_suffix_then_append();
 
   std::string cmd = "rm -rf " + g_dir;
   if (system(cmd.c_str()) != 0) {}

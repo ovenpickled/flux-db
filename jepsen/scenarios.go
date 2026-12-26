@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"math/rand"
 	"sync"
 	"time"
 )
@@ -19,6 +20,7 @@ type Scenario struct {
 	Expect           string // "pass" | "violation"
 	Duration         time.Duration
 	Nodes            int
+	Raft             bool
 	ReadFromFollower bool
 	Nemesis          func(r *Run)
 }
@@ -28,11 +30,34 @@ type Run struct {
 	C     *Cluster
 	Rec   *Recorder
 	Ctx   context.Context
+	Rng   *rand.Rand // for the nemesis goroutine only
+	Keys  []string
 	start time.Time
 	Logf  func(format string, a ...any)
 
-	mu    sync.Mutex
-	notes []string
+	mu       sync.Mutex
+	notes    []string
+	problems []string
+}
+
+// Fail records that the run did not meet a requirement, whatever the checker says.
+func (r *Run) Fail(format string, a ...any) {
+	msg := fmt.Sprintf(format, a...)
+	r.mu.Lock()
+	r.problems = append(r.problems, msg)
+	r.mu.Unlock()
+	r.Logf("FAILED: %s", msg)
+}
+
+func (r *Run) Problems() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.problems...)
+}
+
+func (r *Run) acked() (n int) {
+	r.Rec.stat(func(s *Stats) { n = s.WritesAcked })
+	return n
 }
 
 // Note records a fact worth printing in the summary (and in the log).
@@ -62,7 +87,37 @@ func (r *Run) At(d time.Duration) bool {
 	}
 }
 
+// probes connects one client per key to node n. The returned function makes each send a
+// read (recorded in the history like any other) and returns a group to wait for them.
+func (r *Run) probes(n *Node) func() *sync.WaitGroup {
+	addr := n.Addr()
+	var clients []*Client
+	for k := range r.Keys {
+		c := NewClient(800+k, r.C, r.Rec, int64(k), nil)
+		if _, err := c.conn(addr); err != nil {
+			r.Logf("probe could not connect: %v", err)
+		}
+		clients = append(clients, c)
+	}
+	return func() *sync.WaitGroup {
+		wg := &sync.WaitGroup{}
+		for k, c := range clients {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer c.CloseAll()
+				c.read(r.Keys[k], addr)
+			}()
+		}
+		return wg
+	}
+}
+
 func scenarios() []Scenario {
+	return append(asyncScenarios(), raftScenarios()...)
+}
+
+func asyncScenarios() []Scenario {
 	return []Scenario{
 		{
 			Name:     "control",
@@ -156,6 +211,183 @@ func scenarios() []Scenario {
 			Nemesis: func(r *Run) {
 				r.Logf("replication link delayed by 150ms (no other fault)")
 				r.C.SetLinkDelay(150 * time.Millisecond)
+			},
+		},
+	}
+}
+
+func raftScenarios() []Scenario {
+	return []Scenario{
+		{
+			Name: "raft-control", Desc: "Raft, 3 nodes, no faults", Expect: "pass",
+			Duration: 5 * time.Second, Nodes: 3, Raft: true,
+			Nemesis: func(r *Run) {},
+		},
+		{
+			Name: "raft-leader-kill", Desc: "Raft: kill -9 whichever node leads, three times, restarting each",
+			Expect: "pass", Duration: 10 * time.Second, Nodes: 3, Raft: true,
+			Nemesis: func(r *Run) {
+				for at := 2 * time.Second; at < 9*time.Second; at += 2500 * time.Millisecond {
+					if !r.At(at) {
+						return
+					}
+					i := r.C.FindLeader(time.Second, -1)
+					if i < 0 {
+						r.Fail("no leader %s into the run", at)
+						return
+					}
+					r.Logf("kill -9 leader %s", r.C.Nodes[i].Name)
+					r.C.Nodes[i].Kill()
+					r.At(at + time.Second)
+					if err := r.C.Nodes[i].Start(""); err != nil {
+						r.Fail("restart of %s: %v", r.C.Nodes[i].Name, err)
+					}
+				}
+			},
+		},
+		{
+			Name: "raft-leader-partition", Desc: "Raft: cut the leader off; the majority must carry on and the old leader must not serve",
+			Expect: "pass", Duration: 9 * time.Second, Nodes: 3, Raft: true,
+			Nemesis: func(r *Run) {
+				if !r.At(2 * time.Second) {
+					return
+				}
+				i := r.C.FindLeader(time.Second, -1)
+				if i < 0 {
+					r.Fail("no leader to partition")
+					return
+				}
+				r.Logf("isolate leader %s (clients can still reach it)", r.C.Nodes[i].Name)
+				r.C.Isolate(i)
+				if !r.At(4 * time.Second) {
+					return
+				}
+				before := r.acked()
+				if !r.At(6 * time.Second) {
+					return
+				}
+				n := r.acked() - before
+				if n == 0 {
+					r.Fail("the majority side acknowledged nothing while the old leader was cut off")
+				}
+				r.Note("%d writes acknowledged by the majority between 4s and 6s of the partition", n)
+				r.Logf("heal")
+				r.C.UnblockLinks()
+			},
+		},
+		{
+			Name: "raft-failover", Desc: "the failover-async schedule on Raft: partition, kill the leader, rejoin it with its data",
+			Expect: "pass", Duration: 9 * time.Second, Nodes: 3, Raft: true,
+			Nemesis: func(r *Run) {
+				if !r.At(2 * time.Second) {
+					return
+				}
+				i := r.C.FindLeader(time.Second, -1)
+				if i < 0 {
+					r.Fail("no leader to partition")
+					return
+				}
+				r.C.Isolate(i)
+				if !r.At(2700 * time.Millisecond) {
+					return
+				}
+				r.Logf("kill -9 old leader %s", r.C.Nodes[i].Name)
+				r.C.Nodes[i].Kill()
+				if r.C.FindLeader(3*time.Second, i) < 0 {
+					r.Fail("the two remaining nodes elected no leader")
+				}
+				r.Rec.PauseWrites(400 * time.Millisecond)
+				if !r.At(5 * time.Second) {
+					return
+				}
+				r.C.UnblockLinks()
+				r.Logf("heal and restart %s on the same data directory (no wipe)", r.C.Nodes[i].Name)
+				if err := r.C.Nodes[i].Start(""); err != nil {
+					r.Fail("restart: %v", err)
+				}
+			},
+		},
+		{
+			Name: "raft-leader-pause", Desc: "Raft: freeze and cut off the leader until another takes over, then wake it",
+			Expect: "pass", Duration: 10 * time.Second, Nodes: 3, Raft: true,
+			Nemesis: func(r *Run) {
+				for at := 2 * time.Second; at < 9*time.Second; at += 2500 * time.Millisecond {
+					if !r.At(at) {
+						return
+					}
+					i := r.C.FindLeader(time.Second, -1)
+					if i < 0 {
+						r.Fail("no leader %s into the run", at)
+						return
+					}
+					// probe clients connect while the node can still accept them
+					probes := r.probes(r.C.Nodes[i])
+					r.Logf("SIGSTOP and isolate leader %s", r.C.Nodes[i].Name)
+					r.C.Nodes[i].Pause()
+					r.C.Isolate(i)
+					r.At(at + 1500*time.Millisecond)
+					r.Logf("SIGCONT %s, still cut off: it believes it is the leader", r.C.Nodes[i].Name)
+					// reads that are already waiting when it wakes, after others moved on
+					answered := probes()
+					time.Sleep(50 * time.Millisecond)
+					r.C.Nodes[i].Resume()
+					answered.Wait()
+					r.At(at + 2100*time.Millisecond)
+					r.C.UnblockLinks()
+				}
+			},
+		},
+		{
+			Name: "raft-chaos", Desc: "Raft, 5 nodes: random kills, restarts, isolations and heals", Expect: "pass",
+			Duration: 15 * time.Second, Nodes: 5, Raft: true,
+			Nemesis: func(r *Run) {
+				faults := 0
+				for at := time.Second; at < 14*time.Second; at += time.Duration(400+r.Rng.Intn(800)) * time.Millisecond {
+					if !r.At(at) {
+						break
+					}
+					var down []*Node
+					for _, n := range r.C.Nodes {
+						if !n.Running() {
+							down = append(down, n)
+						}
+					}
+					i := r.Rng.Intn(len(r.C.Nodes))
+					if l := r.C.FindLeader(0, -1); l >= 0 && r.Rng.Intn(2) == 0 {
+						i = l // aim at the leader half of the time
+					}
+					switch r.Rng.Intn(4) {
+					case 0:
+						if len(down) < 2 && r.C.Nodes[i].Running() {
+							r.Logf("kill -9 %s", r.C.Nodes[i].Name)
+							r.C.Nodes[i].Kill()
+							faults++
+						}
+					case 1:
+						if len(down) > 0 {
+							r.Logf("restart %s", down[0].Name)
+							if err := down[0].Start(""); err != nil {
+								r.Fail("restart: %v", err)
+							}
+						}
+					case 2:
+						r.Logf("isolate %s", r.C.Nodes[i].Name)
+						r.C.UnblockLinks()
+						r.C.Isolate(i)
+						faults++
+					default:
+						r.Logf("heal")
+						r.C.UnblockLinks()
+					}
+				}
+				for _, n := range r.C.Nodes {
+					if !n.Running() {
+						if err := n.Start(""); err != nil {
+							r.Fail("restart: %v", err)
+						}
+					}
+				}
+				r.Note("%d kills and isolations injected", faults)
 			},
 		},
 	}

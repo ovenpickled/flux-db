@@ -163,6 +163,16 @@ func (p *Proxy) pump(src, dst net.Conn) {
 				time.Sleep(wait)
 			}
 		}
+		// the link may have been cut while this chunk was being delayed
+		p.mu.Lock()
+		for p.blocked && !p.closed && !pp.dead {
+			p.cond.Wait()
+		}
+		lost := p.closed || p.blocked
+		p.mu.Unlock()
+		if lost {
+			return
+		}
 		if _, err := dst.Write(c.data); err != nil {
 			return
 		}

@@ -49,6 +49,8 @@
 /test_wal
 /test_metrics
 /benchmark
+/raft_sim
+/raft_mutant
 
 # AOF log
 /aof.log

@@ -32,8 +32,15 @@ problem but doesn't would mean the harness cannot see it, so both outcomes are t
 | `leader-crash-restart` | `kill -9` the leader, restart it on the same data directory | linearizable: acknowledged writes survive a crash |
 | `failover-async` | cut the replication link, keep writing to the leader, `kill -9` it, promote the follower | **violation**: asynchronous replication loses acknowledged writes |
 | `stale-follower-reads` | read from the follower over a slow replication link | **violation**: follower reads are stale |
+| `raft-control` | none, 3 nodes | linearizable |
+| `raft-leader-kill` | `kill -9` the leader three times | linearizable |
+| `raft-leader-partition` | cut the leader off | linearizable, and the majority keeps committing |
+| `raft-failover` | the `failover-async` schedule, no wipe | linearizable |
+| `raft-leader-pause` | `SIGSTOP` and cut off the leader, wake it with reads waiting | linearizable: no stale reads |
+| `raft-chaos` | 5 nodes, random kills and isolations | linearizable |
 
-When the Raft milestone lands, `failover-async` is the test that should flip to *linearizable*.
+Raft scenarios also require a write to commit after healing. Unknown writes whose value no
+read ever returned are left out of the check, which cannot change the verdict.
 
 ## How a history is recorded
 
@@ -56,7 +63,8 @@ operator checking the data. Without that, one run in five was linearizable by lu
 
 ## How the faults work
 
-Followers replicate through a small TCP proxy (`proxy.go`). `Block()` is a partition: nothing
+Followers replicate through a small TCP proxy (`proxy.go`); Raft clusters use one proxy per
+direction between each pair of nodes, and clients still reach a cut-off node. `Block()` is a partition: nothing
 crosses the link, and **bytes that were "in flight" are lost if the sender dies while it is
 blocked**, just as they would be on a real network. `SetDelay()` makes the link slow while
 preserving order. This is a deterministic way to create replication lag, instead of hoping to
@@ -71,8 +79,7 @@ number of acknowledged writes that existed only on the dead leader.
 - **Power loss.** `kill -9` stops the process but the operating system keeps its page cache,
   so unsynced data survives. Whether `--fsync everysec` loses a second of writes on power loss
   needs a fault-injecting filesystem (for example LazyFS), not a process kill.
-- **Partitions between clients and servers**, or between more than two nodes. Only the
-  replication link is faulty.
+- **Partitions between clients and servers.** Only links between servers are faulty.
 - **Multi-key behaviour.** Each key is checked as its own register; there are no transactions
   to check. Only `set` and `get` are exercised, not `del`, `append`, TTLs or sorted sets.
 - **Scale.** Five clients on three keys for several seconds: enough to expose these bugs, far
