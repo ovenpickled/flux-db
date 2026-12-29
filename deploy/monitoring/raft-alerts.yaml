@@ -1,0 +1,60 @@
+# Plain Prometheus rules for a 3-node Raft cluster scraped as one job.
+# Check with:  promtool check rules deploy/monitoring/raft-alerts.yaml
+# What to do when one fires: docs/runbook-raft.md
+groups:
+  - name: fluxdb-raft
+    rules:
+      - alert: FluxRaftNoLeader
+        expr: sum by (job) (fluxdb_repl_is_leader and fluxdb_raft_term) == 0
+        for: 30s
+        labels: {severity: critical}
+        annotations:
+          summary: "No Raft leader: writes and reads are failing"
+
+      - alert: FluxRaftTwoLeaders
+        expr: sum by (job) (fluxdb_repl_is_leader and fluxdb_raft_term) > 1
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: "Two nodes claim leadership for over a minute"
+
+      - alert: FluxRaftPeerMissing
+        expr: (fluxdb_repl_followers_connected and fluxdb_raft_term) < 2 and fluxdb_repl_is_leader == 1
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: "The leader has lost a follower: one more failure stops the cluster"
+
+      - alert: FluxRaftLeaderFlapping
+        expr: increase(fluxdb_raft_leader_changes_total[10m]) > 3
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.instance }} saw repeated leader changes"
+
+      - alert: FluxRaftNodeBehind
+        expr: max by (job) (fluxdb_raft_commit_index) - on (job) group_right fluxdb_raft_commit_index > 10000
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.instance }} is {{ $value }} entries behind"
+
+      - alert: FluxRaftWritesStuck
+        expr: fluxdb_raft_pending_writes > 0 and delta(fluxdb_raft_commit_index[1m]) == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "Writes are waiting but nothing is being committed"
+
+      - alert: FluxRaftLogNotCompacting
+        expr: fluxdb_raft_log_entries > 50000
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "Raft log on {{ $labels.instance }} is not being compacted"
+
+      - alert: FluxRaftSnapshotSlow
+        expr: fluxdb_raft_snapshot_duration_seconds > 0.5
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "Snapshots pause {{ $labels.instance }} for {{ $value }}s"
