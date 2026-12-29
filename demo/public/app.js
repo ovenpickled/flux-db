@@ -31,7 +31,7 @@
   }
 
   // one card per node, built once and then updated, so buttons stay clickable
-  const FIELDS = [['term', 'term'], ['commit', 'committed'], ['applied', 'applied'], ['snapshot', 'snapshot at'], ['log', 'log entries']];
+  const FIELDS = [['term', 'term'], ['commit', 'committed'], ['applied', 'applied'], ['snapshot', 'snapshot'], ['log', 'log size']];
   const cards = [1, 2, 3].map((id) => {
     const card = el('article', 'node');
     const head = el('div', 'node-head');
@@ -41,18 +41,20 @@
     const values = {};
     for (const [key, label] of FIELDS) {
       values[key] = el('dd', '', '-');
-      list.append(el('dt', '', label), values[key]);
+      const cell = el('div');
+      cell.append(el('dt', '', label), values[key]);
+      list.append(cell);
     }
     const buttons = el('div', 'node-buttons');
-    const make = (label, action) => {
-      const b = el('button', '', label);
+    const make = (label, action, cls) => {
+      const b = el('button', cls, label);
       b.addEventListener('click', () => send({ type: 'chaos', action, node: id }));
       buttons.append(b);
       return b;
     };
-    const kill = make('kill -9', 'kill');
-    const freeze = make('freeze', 'freeze');
-    const restart = make('restart', 'restart');
+    const kill = make('kill -9', 'kill', 'danger');
+    const freeze = make('freeze', 'freeze', 'ice');
+    const restart = make('restart', 'restart', 'good');
     card.append(head, list, buttons);
     $('nodes').append(card);
     return { card, role, values, kill, freeze, restart };
@@ -64,22 +66,48 @@
       const c = cards[node.id - 1];
       c.card.className = `node is-${node.role.replace(' ', '-')}`;
       c.role.textContent = node.role;
-      for (const [key] of FIELDS) c.values[key].textContent = node[key] === undefined ? '-' : node[key];
+      for (const [key] of FIELDS) {
+        const text = node[key] === undefined ? '-' : String(node[key]);
+        const dd = c.values[key];
+        if (dd.textContent === text) continue;
+        dd.textContent = text;
+        dd.classList.remove('flash');
+        void dd.offsetWidth;          // restarts the animation
+        dd.classList.add('flash');
+      }
       const stopped = node.role === 'down' || node.role === 'frozen';
       c.kill.disabled = node.role === 'down';
       c.freeze.disabled = stopped;
       c.restart.disabled = !stopped;
       c.restart.textContent = node.role === 'frozen' ? 'thaw' : 'restart';
     }
+
+    const up = state.nodes.filter((n) => n.role !== 'down' && n.role !== 'frozen').length;
+    const status = $('status');
+    let kind = 'ok';
+    let text = `● leader: node ${leader} · ${up}/3 nodes up`;
+    if (up < 2) { kind = 'bad'; text = `✕ no majority: ${up}/3 nodes up, the cluster refuses to serve`; }
+    else if (!leader) { kind = 'warn'; text = '◌ electing a leader…'; }
+    else if (up < 3) { kind = 'warn'; }
+    status.className = `status ${kind}`;
+    if (status.textContent !== text) status.textContent = text;
+
     $('kill-leader').disabled = !leader;
     $('freeze-leader').disabled = !leader;
     const left = Math.max(0, Math.round((state.resetAt - Date.now()) / 60000));
-    $('reset-in').textContent = `data resets in about ${left} min`;
+    $('reset-in').textContent = `Data resets in about ${left} min.`;
+    window.FluxViz.update(state);
   }
 
   function addEvent(event) {
     const box = $('events');
-    box.appendChild(el('div', '', `${new Date(event.at).toLocaleTimeString()}  ${event.text}`));
+    let kind = '';
+    if (/leader/.test(event.text)) kind = 'good';
+    else if (/kill|exited|wiping/.test(event.text)) kind = 'danger';
+    else if (/freeze|thaw|snapshot/.test(event.text)) kind = 'ice';
+    const row = el('div', kind ? `ev-${kind}` : '');
+    row.append(el('time', '', new Date(event.at).toLocaleTimeString([], { hour12: false })), el('span', '', event.text));
+    box.appendChild(row);
     while (box.childElementCount > 100) box.firstChild.remove();
     box.scrollTop = box.scrollHeight;
   }
@@ -100,28 +128,38 @@
       else if (msg.type === 'out') print(msg.text, msg.cls);
     };
     ws.onclose = () => {
-      print('(disconnected, reconnecting...)', 'sys');
+      $('status').className = 'status warn';
+      $('status').textContent = '◌ disconnected, reconnecting…';
       setTimeout(connect, delay);
       delay = Math.min(15000, delay * 2);
     };
   }
 
+  function run(line) {
+    line = line.trim();
+    if (!line) return;
+    history.push(line);
+    historyIdx = history.length;
+    if (line === 'clear' || line === 'cls') { output.textContent = ''; return; }
+    const target = Number($('target').value);
+    print(`> ${line}${target ? `   (to node ${target})` : ''}`, 'cmd');
+    send({ type: 'cmd', line, target });
+  }
+
   $('kill-leader').addEventListener('click', () => send({ type: 'chaos', action: 'kill', node: leader }));
   $('freeze-leader').addEventListener('click', () => send({ type: 'chaos', action: 'freeze', node: leader }));
   $('heal').addEventListener('click', () => send({ type: 'chaos', action: 'heal' }));
-  $('burst').addEventListener('click', () => send({ type: 'burst' }));
+  $('burst').addEventListener('click', () => { window.FluxViz.surge(); send({ type: 'burst' }); });
+  $('run').addEventListener('click', () => { run(input.value); input.value = ''; });
+  $('chips').addEventListener('click', (e) => {
+    const cmd = e.target.dataset.cmd;
+    if (cmd) run(cmd);
+  });
 
   input.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
-      const line = input.value.trim();
+      run(input.value);
       input.value = '';
-      if (!line) return;
-      history.push(line);
-      historyIdx = history.length;
-      if (line === 'clear' || line === 'cls') { output.textContent = ''; return; }
-      const target = Number($('target').value);
-      print(`> ${line}${target ? `   (to node ${target})` : ''}`, 'cmd');
-      send({ type: 'cmd', line, target });
     } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
       e.preventDefault();
       historyIdx = Math.max(0, Math.min(history.length, historyIdx + (e.key === 'ArrowUp' ? -1 : 1)));
