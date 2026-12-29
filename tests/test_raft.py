@@ -43,7 +43,7 @@ def wait_for(pred, what, timeout=15):
 
 
 class Cluster:
-    def __init__(self, n=3):
+    def __init__(self, n=3, extra=()):
         self.dir = tempfile.mkdtemp(prefix="fluxraft.")
         ports = {i: free_port() for i in range(1, n + 1)}
         peers = ",".join("%d=127.0.0.1:%d" % (i, p) for i, p in ports.items())
@@ -54,7 +54,7 @@ class Cluster:
             port = free_port()
             self.nodes[i] = Server(d, port=port, extra_args=[
                 "--metrics-port", "0", "--raft-id", str(i), "--raft-peers", peers,
-                "--advertise", "127.0.0.1:%d" % port, "--raft-tick-ms", "30"])
+                "--advertise", "127.0.0.1:%d" % port, "--raft-tick-ms", "30", *extra])
 
     def __enter__(self):
         for s in self.nodes.values():
@@ -85,6 +85,17 @@ class Cluster:
                 if self.call(i, "role")[0] == b"leader" and not is_err(self.call(i, "get", "_probe")):
                     return i
         return wait_for(find, "a leader")
+
+    def make_leader(self, want):
+        """Kill leaders until `want` wins an election."""
+        for _ in range(30):
+            lead = self.leader()
+            if lead == want:
+                return
+            self.nodes[lead].kill9()
+            self.leader()
+            self.nodes[lead].start()
+        raise AssertionError("node %d never became leader" % want)
 
     def converge(self):
         def same():
@@ -211,6 +222,110 @@ def metrics_show_exactly_one_leader():
                 values.append(int(body.split("\nfluxdb_repl_is_leader ")[1].split()[0]))
             return sum(values) == 1
         wait_for(one_leader, "one leader in the metrics")
+
+
+SMALL = ("--raft-snapshot-entries", "100")
+
+
+def fill(c, lead, prefix, n):
+    cl = c.nodes[lead].client()
+    for i in range(0, n, 50):
+        got = cl.pipeline([("set", "%s%d" % (prefix, j % 40), "v%d" % j) for j in range(i, i + 50)])
+        assert got == [None] * 50, got[:3]
+    cl.close()
+
+
+def expect_data(c, i):
+    cl = c.nodes[i].client()
+    try:
+        assert cl.call("get", "bin") == b"a\x00b\r\n"
+        assert cl.call("zscore", "z", "two") == 2.5
+        assert cl.call("get", "a39") == b"v2999"
+        assert 0 < cl.call("pttl", "bin") <= 600000
+    finally:
+        cl.close()
+
+
+def seed_data(c, lead):
+    assert c.call(lead, "set", "bin", b"a\x00b\r\n") is None
+    c.call(lead, "pexpire", "bin", 600000)
+    c.call(lead, "zadd", "z", 2.5, "two")
+    fill(c, lead, "a", 3000)
+
+
+@test
+def log_stays_bounded():
+    with Cluster(extra=SMALL) as c:
+        lead = c.leader()
+        sizes = []
+        for _ in range(3):
+            fill(c, lead, "a", 3000)
+            time.sleep(0.3)
+            sizes.append(max(os.path.getsize(s.wal_path) for s in c.nodes.values()))
+        # 9000 writes are ~400 KiB; only about 100-150 entries should remain
+        assert max(sizes) < 20000, sizes
+        for s in c.nodes.values():
+            assert os.path.exists(os.path.join(s.data_dir, "raft.snap"))
+
+
+@test
+def lagging_follower_catches_up_by_snapshot():
+    with Cluster(extra=SMALL) as c:
+        lead = c.leader()
+        behind = next(i for i in c.nodes if i != lead)
+        c.nodes[behind].kill9()
+        seed_data(c, lead)
+        c.nodes[behind].start()
+        wait_for(lambda: "installed snapshot" in c.nodes[behind].log(), "snapshot install")
+        c.make_leader(behind)          # now it has to answer from what it received
+        expect_data(c, behind)
+
+
+@test
+def restart_recovers_from_snapshot():
+    with Cluster(extra=SMALL) as c:
+        seed_data(c, c.leader())
+        for s in c.nodes.values():
+            s.kill9()
+        for s in c.nodes.values():
+            s.start()
+        lead = c.leader()
+        expect_data(c, lead)
+        assert c.call(lead, "set", "more", "1") is None
+
+
+@test
+def large_snapshot_is_sent_in_chunks():
+    with Cluster(extra=SMALL) as c:
+        lead = c.leader()
+        behind = next(i for i in c.nodes if i != lead)
+        c.nodes[behind].kill9()
+        for i in range(24):
+            assert c.call(lead, "set", "big%d" % i, bytes([65 + i]) * (1 << 20)) is None
+        fill(c, lead, "a", 300)
+        c.nodes[behind].start()
+        wait_for(lambda: "installed snapshot" in c.nodes[behind].log(), "snapshot install", 30)
+        c.make_leader(behind)
+        assert c.call(behind, "get", "big23") == bytes([65 + 23]) * (1 << 20)
+
+
+@test
+def damaged_snapshot_is_refused():
+    with Cluster(1, extra=SMALL) as c:
+        fill(c, c.leader(), "a", 500)
+        s = c.nodes[1]
+        s.stop()
+        path = os.path.join(s.data_dir, "raft.snap")
+        with open(path, "r+b") as f:
+            f.seek(40)
+            byte = f.read(1)
+            f.seek(40)
+            f.write(bytes([byte[0] ^ 1]))
+        try:
+            s.start()
+            raise AssertionError("started from a damaged snapshot")
+        except RuntimeError:
+            pass
 
 
 @test

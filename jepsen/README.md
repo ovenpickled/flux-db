@@ -38,6 +38,8 @@ problem but doesn't would mean the harness cannot see it, so both outcomes are t
 | `raft-failover` | the `failover-async` schedule, no wipe | linearizable |
 | `raft-leader-pause` | `SIGSTOP` and cut off the leader, wake it with reads waiting | linearizable: no stale reads |
 | `raft-chaos` | 5 nodes, random kills and isolations | linearizable |
+| `raft-snapshot` | a follower misses thousands of writes | linearizable, caught up by snapshot, logs bounded |
+| `raft-snapshot-chaos` | `raft-chaos` while compacting every 20 entries | linearizable |
 
 Raft scenarios also require a write to commit after healing. Unknown writes whose value no
 read ever returned are left out of the check, which cannot change the verdict.

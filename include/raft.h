@@ -20,7 +20,13 @@
 // No other call may be made between take_ready() and advance().
 //
 // Included: PreVote, CheckQuorum, no-op on election, fast log backtracking,
-// ReadIndex. Not included yet: snapshots/compaction, membership changes.
+// ReadIndex, log compaction and InstallSnapshot. Not included: membership changes.
+//
+// Snapshots: the core never looks inside one. Once the caller has durably saved
+// its state as of an applied index, it calls compact(). When a follower needs
+// entries that are gone, a Snapshot message is emitted with no data; the caller
+// attaches the saved bytes before sending. On the receiving side they come back
+// in Ready::snapshot_data, to be saved and loaded before anything else.
 
 #include <stddef.h>
 #include <stdint.h>
@@ -42,7 +48,7 @@ struct Entry {
 };
 
 enum class MsgType : uint8_t {
-  PreVote, PreVoteResp, Vote, VoteResp, Append, AppendResp,
+  PreVote, PreVoteResp, Vote, VoteResp, Append, AppendResp, Snapshot,
 };
 
 struct Message {
@@ -61,7 +67,23 @@ struct Message {
   uint64_t hint = 0;                // AppendResp !ok: where to retry from
   uint64_t seq = 0;                 // ReadIndex round, echoed by the follower
   std::vector<Entry> entries;
+  std::string snapshot;             // Snapshot: filled in by the caller
 };
+
+struct SnapshotMeta {               // a position in the log
+  uint64_t index = 0;
+  uint64_t term = 0;
+};
+
+// What a restarting node should load. `records` is the stored log in order; once
+// compacted, its first record only marks the position the log starts after.
+struct Recovered {
+  bool ok = false;                  // false: storage is inconsistent
+  bool reset_log = false;           // the log is behind the snapshot: replace it
+  SnapshotMeta base;
+  std::vector<Entry> log;
+};
+Recovered recover(const SnapshotMeta &snapshot, const std::vector<Entry> &records);
 
 struct HardState {                  // must survive restarts
   uint64_t term = 0;
@@ -76,6 +98,10 @@ struct ReadState {                  // a read is safe once applied >= index
 struct Ready {
   bool save_hard_state = false;
   HardState hard_state;
+  // If set: durably replace state and log with this snapshot, before `entries`.
+  bool has_snapshot = false;
+  SnapshotMeta snapshot;
+  std::string snapshot_data;
   // If non-empty: discard the stored log from entries[0].index on, then append.
   std::vector<Entry> entries;
   std::vector<Message> messages;
@@ -91,14 +117,22 @@ struct Config {
   uint32_t max_batch = 64;          // entries per Append
   size_t max_batch_bytes = 1 << 20; // ...and roughly this much data (>= 1 entry)
   uint64_t seed = 1;                // for election timeout jitter
+  uint32_t snapshot_retry_ticks = 50;  // resend an unanswered snapshot after this
 };
 
 enum class Role : uint8_t { Follower, PreCandidate, Candidate, Leader };
 
 class Node {
  public:
-  // `log` holds the persisted entries, indexes 1..N without gaps.
-  Node(const Config &cfg, const HardState &hs, const std::vector<Entry> &log);
+  // `log` holds the persisted entries following `base`, without gaps.
+  // `snapshot` is the saved state the caller has loaded (base <= snapshot).
+  Node(const Config &cfg, const HardState &hs, const std::vector<Entry> &log,
+       const SnapshotMeta &snapshot = SnapshotMeta(), const SnapshotMeta &base = SnapshotMeta());
+
+  // The caller has durably saved its state as of `index` (already applied and
+  // advanced). Entries up to index - keep are forgotten; `keep` of them stay so
+  // that a slightly slow follower doesn't need the whole snapshot.
+  void compact(uint64_t index, uint64_t keep);
 
   void tick();
   void step(const Message &m);
@@ -120,7 +154,9 @@ class Node {
   NodeId leader() const { return leader_; }
   uint64_t term() const { return term_; }
   uint64_t commit_index() const { return commit_; }
-  uint64_t last_index() const { return log_.size(); }
+  uint64_t last_index() const { return base_.index + log_.size(); }
+  const SnapshotMeta &snapshot() const { return snap_; }
+  const SnapshotMeta &base() const { return base_; }   // log() starts after this
   uint64_t term_at(uint64_t index) const;
   const std::vector<Entry> &log() const { return log_; }
 
@@ -132,6 +168,7 @@ class Node {
     uint64_t seq_acked = 0;
     bool active = false;            // answered since the last quorum check
     bool send = false;              // an Append is due
+    uint32_t snapshot_wait = 0;     // ticks before a snapshot may be resent
   };
   struct PendingRead { uint64_t ctx, index, seq; };
 
@@ -153,13 +190,19 @@ class Node {
   void handle_vote_response(const Message &m);
   void handle_append(const Message &m);
   void handle_append_response(const Message &m);
+  void handle_snapshot(const Message &m);
+  const Entry &entry(uint64_t index) const { return log_[index - base_.index - 1]; }
 
   Config cfg_;
   uint64_t rng_;
 
   uint64_t term_ = 0;
   NodeId voted_for_ = 0;
-  std::vector<Entry> log_;          // log_[i] has index i+1
+  std::vector<Entry> log_;          // log_[i] has index base_.index + 1 + i
+  SnapshotMeta base_;
+  SnapshotMeta snap_;               // base_.index <= snap_.index <= applied_
+  bool install_ = false;            // a received snapshot awaits the caller
+  std::string install_data_;
 
   Role role_ = Role::Follower;
   NodeId leader_ = 0;

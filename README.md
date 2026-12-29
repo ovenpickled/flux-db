@@ -115,6 +115,8 @@ Once the server is running on port 1234, use the client to connect:
 | `--raft-peers 1=H:P,2=H:P,...` | `FLUX_RAFT_PEERS` | *(none)* | Raft address of every node, including this one |
 | `--advertise HOST:PORT` | `FLUX_ADVERTISE` | `127.0.0.1:<port>` | client address given out in redirects |
 | `--raft-tick-ms N` | `FLUX_RAFT_TICK_MS` | `100` | heartbeat every 2 ticks, election after 10-20 |
+| `--raft-snapshot-entries N` | `FLUX_RAFT_SNAPSHOT_ENTRIES` | `10000` | snapshot and compact after this many applied entries (0: off) |
+| `--raft-snapshot-bytes N` | `FLUX_RAFT_SNAPSHOT_BYTES` | `67108864` | ...or after this much log (0: off) |
 
 The client reads `FLUX_HOST` / `FLUX_PORT` (default `127.0.0.1:1234`).
 
@@ -176,10 +178,20 @@ done
 | 6 | unavailable; nothing was executed | retry, possibly on another node |
 | 7 | leadership was lost; the write may or may not apply | read before retrying a non-idempotent write |
 
-Limits: the cluster size is fixed, the log is never compacted (it is held in memory and on
-disk), a data directory cannot be converted from standalone to Raft, and peer traffic is
-neither authenticated nor encrypted, so keep the Raft port private. The Helm chart does not
-deploy Raft mode yet.
+### Snapshots and log compaction
+
+Each node periodically writes its whole state to `raft.snap` and drops the log that the
+snapshot covers, keeping a quarter of the interval so a slightly slow follower can catch up
+from the log. A follower that is further behind is sent the snapshot.
+
+A snapshot is written on the event loop, so the node answers nothing while it runs. Measured
+on one development container with 100-byte values: 11 ms at 10k keys, 0.1 s at 100k, 0.5 s at
+500k. Well beyond that the pause can exceed the election timeout and cause leader changes;
+raise `--raft-tick-ms` if so.
+
+Limits: the cluster size is fixed, the dataset must fit in memory, a data directory cannot be
+converted from standalone to Raft, and peer traffic is neither authenticated nor encrypted,
+so keep the Raft port private. The Helm chart does not deploy Raft mode yet.
 
 The core (`raft.cpp`) does no I/O. `make raft_sim && ./raft_sim` runs it through seeded
 crashes and partitions, and `make raft-mutants` checks that the simulator catches planted bugs.
