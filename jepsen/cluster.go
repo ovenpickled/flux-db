@@ -2,12 +2,14 @@ package main
 
 import (
 	"fmt"
+	"math/rand"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -27,13 +29,32 @@ type Node struct {
 	exited chan struct{}
 }
 
+var (
+	portsMu   sync.Mutex
+	portsUsed = map[int]bool{}
+)
+
+// freePort picks a port for a server to listen on later. It stays below Linux's
+// ephemeral range (32768 and up), from which the OS takes ports for the proxies and
+// for outgoing connections: one of those could otherwise grab a node's port before
+// the node binds it, or while the node is down.
 func freePort() (int, error) {
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return 0, err
+	portsMu.Lock()
+	defer portsMu.Unlock()
+	for attempt := 0; attempt < 500; attempt++ {
+		port := 20000 + rand.Intn(10000)
+		if portsUsed[port] {
+			continue
+		}
+		l, err := net.Listen("tcp", fmt.Sprintf(":%d", port))
+		if err != nil {
+			continue
+		}
+		_ = l.Close()
+		portsUsed[port] = true
+		return port, nil
 	}
-	defer l.Close()
-	return l.Addr().(*net.TCPAddr).Port, nil
+	return 0, fmt.Errorf("no free port between 20000 and 30000")
 }
 
 func (n *Node) Addr() string { return fmt.Sprintf("127.0.0.1:%d", n.Port) }
@@ -285,6 +306,9 @@ func (c *Cluster) Start() error {
 		if i < 0 {
 			return fmt.Errorf("no leader was elected")
 		}
+		if err := c.waitAllJoined(15 * time.Second); err != nil {
+			return err
+		}
 		c.leader.Store(int32(i))
 		return nil
 	}
@@ -307,6 +331,35 @@ func (c *Cluster) Start() error {
 		}
 	}
 	return nil
+}
+
+// waitAllJoined makes sure a Raft scenario starts with every node in the cluster.
+// A majority is enough to elect a leader, so a dead node would otherwise go unnoticed.
+func (c *Cluster) waitAllJoined(timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		var missing *Node
+		for _, n := range c.Nodes {
+			r, err := n.Role()
+			joined := err == nil && (r.Role == "leader" || (r.Role == "follower" && r.Aux == 1))
+			if !n.Running() || !joined {
+				missing = n
+				break
+			}
+		}
+		if missing == nil {
+			return nil
+		}
+		if !time.Now().Before(deadline) {
+			log, _ := os.ReadFile(missing.LogPath)
+			if len(log) > 2000 {
+				log = log[len(log)-2000:]
+			}
+			return fmt.Errorf("%s never joined the cluster (running: %v); end of its log:\n%s",
+				missing.Name, missing.Running(), log)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }
 
 func (c *Cluster) waitLinked(i int, timeout time.Duration) error {

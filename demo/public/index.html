@@ -2,70 +2,97 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0b0f12">
+  <meta name="description" content="A live 3-node Raft cluster of Flux DB, a key-value store built from scratch in C++17. Kill nodes and watch it recover.">
   <title>Flux DB: live Raft cluster</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500;700&amp;display=swap">
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-  <header>
-    <h1>Flux DB <span class="tag">live Raft cluster</span></h1>
-    <p>
-      A Redis-inspired key-value store written from scratch in C++17, with its own Raft implementation.
-      Three real server processes are running right now. Break them and watch what happens.
-      <a href="https://github.com/ovenpickled/flux-db" target="_blank" rel="noopener noreferrer">Source on GitHub</a>
-    </p>
-    <p class="notice">
-      Shared public demo: other visitors see and control the same cluster, and data is wiped regularly.
-      All three nodes share one container, so this shows the protocol, not survival of a machine failure.
-    </p>
+  <canvas id="rain" aria-hidden="true"></canvas>
+
+  <header class="hero">
+    <canvas id="cube" aria-hidden="true"></canvas>
+    <div class="hero-text">
+      <h1><span class="br">&lt;</span>Flux DB<span class="br">&gt;</span></h1>
+      <p class="tagline">Key-value store. No dependencies. Built from scratch.</p>
+      <p class="sub">C++17 with its own Raft implementation. Three real server processes are running
+        right now. <strong>Break them.</strong></p>
+      <p><a class="link" href="https://github.com/ovenpickled/flux-db" target="_blank" rel="noopener noreferrer">view source →</a></p>
+    </div>
   </header>
 
   <main>
-    <section id="nodes" aria-label="Cluster nodes"></section>
+    <p id="status" class="status" role="status">connecting…</p>
 
-    <section class="controls">
-      <button id="kill-leader">Kill the leader</button>
-      <button id="freeze-leader">Freeze the leader</button>
-      <button id="heal">Heal everything</button>
-      <button id="burst">Write 500 keys</button>
-      <span id="reset-in" class="muted"></span>
+    <section class="panel stage">
+      <canvas id="topology" role="img" aria-label="Diagram of the three nodes and the links between them"></canvas>
+      <p class="caption">Live node states. The moving packets illustrate replication traffic.</p>
     </section>
 
-    <details>
-      <summary>Things to try</summary>
-      <ol>
-        <li>Write a key, kill the leader, read the key back. Acknowledged writes survive.</li>
-        <li>Kill two nodes. The last one refuses to serve, because it has no majority.</li>
-        <li>Kill a follower, click “Write 500 keys”, restart it. It catches up from a snapshot.</li>
-        <li>Send a write to a follower (choose it under “send to”). It names the leader instead.</li>
-      </ol>
-    </details>
+    <section class="controls">
+      <button id="kill-leader" class="danger">Kill the leader</button>
+      <button id="freeze-leader" class="ice">Freeze the leader</button>
+      <button id="heal" class="good">Heal everything</button>
+      <button id="burst">Write 500 keys</button>
+    </section>
+
+    <section id="nodes" aria-label="Cluster nodes"></section>
 
     <section class="panes">
-      <div class="pane">
-        <h2>Terminal</h2>
+      <div class="panel term">
+        <div class="bar"><i></i><i></i><i></i><span>terminal</span></div>
         <div id="output" class="scroll" aria-live="polite"></div>
+        <div class="chips" id="chips">
+          <button data-cmd='set greeting "hello world"'>set</button>
+          <button data-cmd="get greeting">get</button>
+          <button data-cmd="zadd board 100 alice">zadd</button>
+          <button data-cmd='zquery board 0 "" 0 10'>zquery</button>
+          <button data-cmd="role">role</button>
+          <button data-cmd="help">help</button>
+        </div>
         <div class="input-row">
           <span class="prompt">&gt;</span>
-          <input id="cmd-input" type="text" autocomplete="off" autocapitalize="off" spellcheck="false"
-                 placeholder="set greeting &quot;hello world&quot;" maxlength="512" aria-label="Command">
-          <label class="muted">send to
-            <select id="target">
-              <option value="0">leader</option>
-              <option value="1">node 1</option>
-              <option value="2">node 2</option>
-              <option value="3">node 3</option>
-            </select>
-          </label>
+          <input id="cmd-input" type="text" autocomplete="off" autocapitalize="off" autocorrect="off"
+                 spellcheck="false" enterkeyhint="send" maxlength="512" aria-label="Command"
+                 placeholder="type a command">
+          <button id="run">run</button>
         </div>
+        <label class="send-to">send to
+          <select id="target">
+            <option value="0">leader</option>
+            <option value="1">node 1</option>
+            <option value="2">node 2</option>
+            <option value="3">node 3</option>
+          </select>
+        </label>
       </div>
-      <div class="pane">
-        <h2>Cluster events</h2>
+
+      <div class="panel">
+        <div class="bar"><i></i><i></i><i></i><span>cluster events</span></div>
         <div id="events" class="scroll"></div>
       </div>
     </section>
+
+    <section class="panel tries">
+      <h2>Things to try</h2>
+      <ol>
+        <li>Write a key, kill the leader, read it back. Acknowledged writes survive.</li>
+        <li>Kill two nodes. The last one refuses to serve, because it has no majority.</li>
+        <li>Kill a follower, write 500 keys, restart it. It catches up from a snapshot.</li>
+        <li>Send a write to a follower. It tells you who the leader is.</li>
+      </ol>
+    </section>
+
+    <footer>
+      <p>Shared public demo: everyone sees and controls the same cluster. All three nodes share one
+        container, so this shows the protocol, not survival of a machine failure.
+        <span id="reset-in"></span></p>
+    </footer>
   </main>
 
+  <script src="/fx.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>
