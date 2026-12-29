@@ -196,6 +196,26 @@ so keep the Raft port private. The Helm chart does not deploy Raft mode yet.
 The core (`raft.cpp`) does no I/O. `make raft_sim && ./raft_sim` runs it through seeded
 crashes and partitions, and `make raft-mutants` checks that the simulator catches planted bugs.
 
+### Cost of consensus
+
+Operations per second, with p99 latency in ms in brackets. One 12-CPU Linux machine,
+8 client processes, 100-byte values. `python3 tools/raft_bench.py` reproduces it.
+
+| Operation | Standalone, fsync everysec | Standalone, fsync always | Raft, 3 nodes |
+|---|---|---|---|
+| SET | 120,075 (0.14) | 1,559 (10.3) | 1,465 (10.4) |
+| SET, pipeline 64 | 810,067 (1.03) | 84,934 (11.8) | 102,342 (10.9) |
+| GET | 175,703 (0.08) | 176,579 (0.09) | 68,217 (0.17) |
+| GET, pipeline 64 | 1,030,336 (0.64) | 1,030,534 (0.64) | 818,809 (0.81) |
+
+Failover (kill -9 the leader until a write succeeds): median 1.28 s, max 1.75 s, 10 trials.
+
+All three Raft nodes share one disk with no network between them, so a real cluster will differ.
+The load generator is Python. Raft outpaces standalone `fsync always` on pipelined writes
+probably because it shares one fsync across connections, which standalone mode does not yet do.
+
+See also the [Raft runbook](docs/runbook-raft.md) and [future work](docs/future-work.md).
+
 ## Failure testing
 
 [`jepsen/`](jepsen/README.md) is a Jepsen-style harness written in Go. It runs real server

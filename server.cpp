@@ -2722,6 +2722,7 @@ static int raft_start(const Config &cfg) {
     }
     raft_meta_save(cfg.data_dir, rc.id, hs);
   }
+  rc.max_batch = 1024;   // bytes are still capped at 1 MB
   rc.seed = get_monotonic_nsec() ^ ((uint64_t)getpid() << 32) ^ rc.id;
   raft::Recovered rec = raft::recover(snap, log);
   if (!rec.ok) raft_config_error("the log was compacted past the snapshot; refusing to start");
