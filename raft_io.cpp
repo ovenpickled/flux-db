@@ -6,6 +6,7 @@
 #include <unistd.h>
 
 #include "include/raft_io.h"
+#include "include/wal.h"
 
 namespace {
 
@@ -45,7 +46,64 @@ void die(const char *what) {
   abort();
 }
 
+// durably replace <dir>/<name>
+void save_atomically(const std::string &dir, const char *name, const std::string &content) {
+  std::string path = dir + "/" + name, tmp = path + ".tmp";
+  int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  if (fd < 0) die("open (atomic save)");
+  for (size_t done = 0; done < content.size();) {
+    ssize_t n = write(fd, content.data() + done, content.size() - done);
+    if (n < 0 && errno == EINTR) continue;
+    if (n < 0) die("write (atomic save)");
+    done += (size_t)n;
+  }
+  if (fsync(fd) != 0) die("fsync (atomic save)");
+  close(fd);
+  if (rename(tmp.c_str(), path.c_str()) != 0) die("rename (atomic save)");
+  int dfd = open(dir.c_str(), O_RDONLY | O_DIRECTORY);
+  if (dfd < 0 || fsync(dfd) != 0) die("fsync data dir");
+  close(dfd);
+}
+
+const char k_snap_magic[] = "FLUXSNP1";
+
 }  // namespace
+
+std::string raft_snap_encode(const raft::SnapshotMeta &at, const std::string &payload) {
+  std::string b(k_snap_magic, 8);
+  put_u64(b, at.index);
+  put_u64(b, at.term);
+  b.append(payload);
+  put_u32(b, wal_crc32((const uint8_t *)b.data() + 8, b.size() - 8));
+  return b;
+}
+
+bool raft_snap_decode(const std::string &bytes, raft::SnapshotMeta *at, std::string *payload) {
+  if (bytes.size() < 8 + 16 + 4 || memcmp(bytes.data(), k_snap_magic, 8) != 0) return false;
+  uint32_t crc = 0;
+  memcpy(&crc, bytes.data() + bytes.size() - 4, 4);
+  if (wal_crc32((const uint8_t *)bytes.data() + 8, bytes.size() - 12) != crc) return false;
+  memcpy(&at->index, bytes.data() + 8, 8);
+  memcpy(&at->term, bytes.data() + 16, 8);
+  if (payload) payload->assign(bytes, 24, bytes.size() - 28);
+  return true;
+}
+
+RaftMetaStatus raft_snap_load(const std::string &dir, std::string *bytes) {
+  FILE *fp = fopen((dir + "/raft.snap").c_str(), "rb");
+  if (!fp) return errno == ENOENT ? RAFT_META_MISSING : RAFT_META_BAD;
+  bytes->clear();
+  char buf[1 << 16];
+  size_t n;
+  while ((n = fread(buf, 1, sizeof(buf), fp)) > 0) bytes->append(buf, n);
+  bool bad = ferror(fp) != 0;
+  fclose(fp);
+  return bad ? RAFT_META_BAD : RAFT_META_OK;
+}
+
+void raft_snap_save(const std::string &dir, const std::string &bytes) {
+  save_atomically(dir, "raft.snap", bytes);
+}
 
 std::string raft_encode_cmd(const std::vector<std::string> &cmd) {
   std::string b;
@@ -88,7 +146,7 @@ std::string raft_encode_msg(const raft::Message &m) {
 bool raft_decode_msg(const std::string &data, raft::Message &m) {
   Reader r(data);
   uint8_t type = r.u8();
-  if (type > (uint8_t)raft::MsgType::AppendResp) return false;
+  if (type > (uint8_t)raft::MsgType::Snapshot) return false;
   m.type = (raft::MsgType)type;
   m.from = r.u32();
   m.to = r.u32();
@@ -130,17 +188,8 @@ RaftMetaStatus raft_meta_load(const std::string &dir, raft::NodeId *id, raft::Ha
 }
 
 void raft_meta_save(const std::string &dir, raft::NodeId id, const raft::HardState &hs) {
-  std::string path = dir + "/raft.meta", tmp = path + ".tmp";
   char buf[96];
-  int n = snprintf(buf, sizeof(buf), "fluxraft1 %u %llu %u end\n", id,
-                   (unsigned long long)hs.term, hs.voted_for);
-  int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-  if (fd < 0) die("open raft.meta.tmp");
-  if (write(fd, buf, (size_t)n) != n) die("write raft.meta");
-  if (fsync(fd) != 0) die("fsync raft.meta");
-  close(fd);
-  if (rename(tmp.c_str(), path.c_str()) != 0) die("rename raft.meta");
-  int dfd = open(dir.c_str(), O_RDONLY | O_DIRECTORY);
-  if (dfd < 0 || fsync(dfd) != 0) die("fsync data dir");
-  close(dfd);
+  snprintf(buf, sizeof(buf), "fluxraft1 %u %llu %u end\n", id, (unsigned long long)hs.term,
+           hs.voted_for);
+  save_atomically(dir, "raft.meta", buf);
 }

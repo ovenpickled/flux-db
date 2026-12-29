@@ -114,7 +114,8 @@ static bool all_zero(const uint8_t *p, size_t n) {
 // Is there an intact later record after the damaged one at `bad`? A crash
 // cannot normally leave one, so it means mid-file damage (for example a flipped
 // bit in a length field), and truncating would throw away good records.
-static bool record_follows(const uint8_t *base, size_t bad, size_t size, uint64_t last_index) {
+static bool record_follows(const uint8_t *base, size_t bad, size_t size, uint64_t last_index,
+                           bool any_index) {
   const size_t k_min_payload = 8 + 8 + 1 + 4;
   uint64_t max_index = last_index + 1 + (size - bad) / (k_header + k_min_payload);
   for (size_t pos = bad + 1; pos + k_header + k_min_payload <= size; ++pos) {
@@ -124,14 +125,15 @@ static bool record_follows(const uint8_t *base, size_t bad, size_t size, uint64_
     memcpy(&crc, base + pos + 4, 4);
     memcpy(&index, base + pos + k_header, 8);
     // cheap checks first, so the CRC is rarely computed
-    if (index <= last_index + 1 || index > max_index) continue;
+    if (!any_index && (index <= last_index + 1 || index > max_index)) continue;
     if (len < k_min_payload || len > size - pos - k_header) continue;
     if (wal_crc32(base + pos + k_header, len) == crc) return true;
   }
   return false;
 }
 
-WalScan wal_scan(const char *path, const std::function<void(const WalRecord &)> &fn) {
+WalScan wal_scan(const char *path, const std::function<void(const WalRecord &)> &fn,
+                 bool compacted) {
   WalScan res;
   std::string data;
   bool exists = false;
@@ -167,7 +169,8 @@ WalScan wal_scan(const char *path, const std::function<void(const WalRecord &)> 
     memcpy(&crc, base + pos + 4, 4);
     if (k_header + (size_t)len > remaining) {
       // cut off by EOF: a torn write, unless good records still follow
-      if (record_follows(base, pos, data.size(), res.last_index)) {
+      // a damaged first record of a compacted log: its index is unknown
+      if (record_follows(base, pos, data.size(), res.last_index, compacted && res.records == 0)) {
         res.corrupt = true;
         res.error = "bad record length at offset " + std::to_string(pos) +
                     " with valid records after it";
@@ -192,7 +195,8 @@ WalScan wal_scan(const char *path, const std::function<void(const WalRecord &)> 
                   " with " + std::to_string(data.size() - rec_end) + " bytes after it";
       return res;
     }
-    if (rec.index != res.last_index + 1) {
+    bool first_may_differ = compacted && res.records == 0 && rec.index > 0;
+    if (!first_may_differ && rec.index != res.last_index + 1) {
       res.corrupt = true;
       res.error = "index gap at offset " + std::to_string(pos) + ": expected " +
                   std::to_string(res.last_index + 1) + ", found " + std::to_string(rec.index);
@@ -234,7 +238,13 @@ static struct {
   std::vector<std::pair<uint64_t, uint64_t>> sparse;   // (index, file offset) every k_sparse records
 } g_wal;
 
+static bool pread_full(int fd, void *buf, size_t n, uint64_t off);
 static const uint64_t k_sparse = 128;
+static std::string g_wal_path;
+
+static bool sparse_due(uint64_t index) {
+  return g_wal.sparse.empty() || (index - 1) % k_sparse == 0;
+}
 
 static Histogram g_fsync_hist(k_fsync_latency_bounds);
 
@@ -279,17 +289,18 @@ static void write_all_or_die(int fd, const char *p, size_t n) {
 }
 
 WalScan wal_open(const char *path, WalFsync mode,
-                 const std::function<void(const WalRecord &)> &replay) {
+                 const std::function<void(const WalRecord &)> &replay, bool compacted) {
   assert(g_wal.fd < 0);
+  g_wal_path = path;
   g_wal.mode = mode;
   g_wal.replaying = true;
   g_wal.sparse.clear();
   g_wal.last_crc = 0;
   WalScan res = wal_scan(path, [&](const WalRecord &r) {
-    if ((r.index - 1) % k_sparse == 0) g_wal.sparse.emplace_back(r.index, r.offset);
+    if (sparse_due(r.index)) g_wal.sparse.emplace_back(r.index, r.offset);
     g_wal.last_crc = r.crc;
     if (replay) replay(r);
-  });
+  }, compacted);
   g_wal.replaying = false;
   if (res.corrupt) {
     fprintf(stderr, "[wal] fatal: %s is corrupt: %s\n", path, res.error.c_str());
@@ -351,7 +362,7 @@ uint64_t wal_append(const std::vector<std::string> &cmd, uint64_t term, uint8_t 
   assert(g_wal.fd >= 0);
   uint64_t index = g_wal.next_index++;
   size_t start = g_wal.buf.size();
-  if ((index - 1) % k_sparse == 0) g_wal.sparse.emplace_back(index, g_wal.file_bytes + start);
+  if (sparse_due(index)) g_wal.sparse.emplace_back(index, g_wal.file_bytes + start);
   encode_record(g_wal.buf, index, term, type, cmd);
   memcpy(&g_wal.last_crc, g_wal.buf.data() + start + 4, 4);
   g_wal.records_appended++;
@@ -389,6 +400,56 @@ bool wal_truncate_from(uint64_t index) {
   g_wal.last_crc = crc;
   while (!g_wal.sparse.empty() && g_wal.sparse.back().first >= index) g_wal.sparse.pop_back();
   return true;
+}
+
+// Atomically make `content` the log file and reopen both descriptors on it.
+static void replace_file(const std::string &content) {
+  std::string tmp = g_wal_path + ".tmp";
+  int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0644);
+  if (fd < 0) wal_die("open (rewrite)");
+  write_all_or_die(fd, content.data(), content.size());
+  if (fsync(fd) != 0) wal_die("fsync (rewrite)");
+  if (rename(tmp.c_str(), g_wal_path.c_str()) != 0) wal_die("rename (rewrite)");
+  fsync_dir_of(g_wal_path.c_str());
+  int rfd = open(g_wal_path.c_str(), O_RDONLY);
+  if (rfd < 0) wal_die("open (read)");
+  while (g_wal.syncing.exchange(true)) sched_yield();   // the fsync thread uses fd
+  close(g_wal.fd);
+  close(g_wal.rfd);
+  g_wal.fd = fd;
+  g_wal.rfd = rfd;
+  g_wal.dirty = false;
+  g_wal.syncing = false;
+  g_wal.file_bytes = content.size();
+}
+
+bool wal_compact(uint64_t keep_from) {
+  wal_sync_point();
+  WalCursor cur;
+  if (keep_from > g_wal.written_index || !wal_cursor_open(keep_from, cur)) return false;
+  std::string content(k_magic, sizeof(k_magic));
+  content.resize(sizeof(k_magic) + (size_t)(g_wal.file_bytes - cur.offset));
+  if (!pread_full(g_wal.rfd, &content[sizeof(k_magic)], content.size() - sizeof(k_magic), cur.offset))
+    wal_die("read (compact)");
+  std::vector<std::pair<uint64_t, uint64_t>> sparse;
+  sparse.emplace_back(keep_from, sizeof(k_magic));
+  for (const auto &s : g_wal.sparse) {
+    if (s.first > keep_from) sparse.emplace_back(s.first, s.second - cur.offset + sizeof(k_magic));
+  }
+  replace_file(content);
+  g_wal.sparse.swap(sparse);
+  return true;
+}
+
+void wal_reset(uint64_t index, uint64_t term) {
+  g_wal.buf.clear();
+  std::string content(k_magic, sizeof(k_magic));
+  encode_record(content, index, term, WAL_REC_NOOP, std::vector<std::string>());
+  replace_file(content);
+  memcpy(&g_wal.last_crc, content.data() + sizeof(k_magic) + 4, 4);
+  g_wal.next_index = index + 1;
+  g_wal.written_index = index;
+  g_wal.sparse.assign(1, std::make_pair(index, (uint64_t)sizeof(k_magic)));
 }
 
 void wal_fsync_if_dirty() {

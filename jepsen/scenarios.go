@@ -4,6 +4,9 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
@@ -21,6 +24,7 @@ type Scenario struct {
 	Duration         time.Duration
 	Nodes            int
 	Raft             bool
+	SnapshotEvery    int // Raft: applied entries between snapshots (0: the default)
 	ReadFromFollower bool
 	Nemesis          func(r *Run)
 }
@@ -340,56 +344,110 @@ func raftScenarios() []Scenario {
 		{
 			Name: "raft-chaos", Desc: "Raft, 5 nodes: random kills, restarts, isolations and heals", Expect: "pass",
 			Duration: 15 * time.Second, Nodes: 5, Raft: true,
-			Nemesis: func(r *Run) {
-				faults := 0
-				for at := time.Second; at < 14*time.Second; at += time.Duration(400+r.Rng.Intn(800)) * time.Millisecond {
-					if !r.At(at) {
-						break
-					}
-					var down []*Node
-					for _, n := range r.C.Nodes {
-						if !n.Running() {
-							down = append(down, n)
-						}
-					}
-					i := r.Rng.Intn(len(r.C.Nodes))
-					if l := r.C.FindLeader(0, -1); l >= 0 && r.Rng.Intn(2) == 0 {
-						i = l // aim at the leader half of the time
-					}
-					switch r.Rng.Intn(4) {
-					case 0:
-						if len(down) < 2 && r.C.Nodes[i].Running() {
-							r.Logf("kill -9 %s", r.C.Nodes[i].Name)
-							r.C.Nodes[i].Kill()
-							faults++
-						}
-					case 1:
-						if len(down) > 0 {
-							r.Logf("restart %s", down[0].Name)
-							if err := down[0].Start(""); err != nil {
-								r.Fail("restart: %v", err)
-							}
-						}
-					case 2:
-						r.Logf("isolate %s", r.C.Nodes[i].Name)
-						r.C.UnblockLinks()
-						r.C.Isolate(i)
-						faults++
-					default:
-						r.Logf("heal")
-						r.C.UnblockLinks()
-					}
-				}
-				for _, n := range r.C.Nodes {
-					if !n.Running() {
-						if err := n.Start(""); err != nil {
-							r.Fail("restart: %v", err)
-						}
-					}
-				}
-				r.Note("%d kills and isolations injected", faults)
-			},
+			Nemesis: chaos,
 		},
+		{
+			Name: "raft-snapshot", Desc: "Raft: a follower misses thousands of writes and must be sent a snapshot",
+			Expect: "pass", Duration: 9 * time.Second, Nodes: 3, Raft: true, SnapshotEvery: 100,
+			Nemesis: snapshotCatchUp,
+		},
+		{
+			Name: "raft-snapshot-chaos", Desc: "the raft-chaos faults while logs are compacted every 20 entries", Expect: "pass",
+			Duration: 15 * time.Second, Nodes: 5, Raft: true, SnapshotEvery: 20,
+			Nemesis: chaos,
+		},
+	}
+}
+
+// chaos injects random kills, restarts, isolations and heals.
+func chaos(r *Run) {
+	faults := 0
+	for at := time.Second; at < 14*time.Second; at += time.Duration(400+r.Rng.Intn(800)) * time.Millisecond {
+		if !r.At(at) {
+			break
+		}
+		var down []*Node
+		for _, n := range r.C.Nodes {
+			if !n.Running() {
+				down = append(down, n)
+			}
+		}
+		i := r.Rng.Intn(len(r.C.Nodes))
+		if l := r.C.FindLeader(0, -1); l >= 0 && r.Rng.Intn(2) == 0 {
+			i = l // aim at the leader half of the time
+		}
+		switch r.Rng.Intn(4) {
+		case 0:
+			if len(down) < 2 && r.C.Nodes[i].Running() {
+				r.Logf("kill -9 %s", r.C.Nodes[i].Name)
+				r.C.Nodes[i].Kill()
+				faults++
+			}
+		case 1:
+			if len(down) > 0 {
+				r.Logf("restart %s", down[0].Name)
+				if err := down[0].Start(""); err != nil {
+					r.Fail("restart: %v", err)
+				}
+			}
+		case 2:
+			r.Logf("isolate %s", r.C.Nodes[i].Name)
+			r.C.UnblockLinks()
+			r.C.Isolate(i)
+			faults++
+		default:
+			r.Logf("heal")
+			r.C.UnblockLinks()
+		}
+	}
+	for _, n := range r.C.Nodes {
+		if !n.Running() {
+			if err := n.Start(""); err != nil {
+				r.Fail("restart: %v", err)
+			}
+		}
+	}
+	r.Note("%d kills and isolations injected", faults)
+}
+
+// snapshotCatchUp keeps a follower down long enough that the log it needs is gone.
+func snapshotCatchUp(r *Run) {
+	if !r.At(1500 * time.Millisecond) {
+		return
+	}
+	lead := r.C.FindLeader(time.Second, -1)
+	if lead < 0 {
+		r.Fail("no leader")
+		return
+	}
+	follower := r.C.Nodes[(lead+1)%len(r.C.Nodes)]
+	r.Logf("kill -9 follower %s", follower.Name)
+	follower.Kill()
+	if !r.At(5 * time.Second) {
+		return
+	}
+	r.Logf("restart %s, now far behind", follower.Name)
+	if err := follower.Start(""); err != nil {
+		r.Fail("restart: %v", err)
+		return
+	}
+	if !r.At(7 * time.Second) {
+		return
+	}
+	log, err := os.ReadFile(follower.LogPath)
+	if err != nil || !strings.Contains(string(log), "installed snapshot") {
+		r.Fail("%s caught up without a snapshot, so this run proved nothing", follower.Name)
+	}
+	// about 100-150 entries of roughly 50 bytes should be all that is left
+	for _, n := range r.C.Nodes {
+		st, err := os.Stat(filepath.Join(n.DataDir, "wal.log"))
+		if err != nil {
+			r.Fail("%v", err)
+		} else if st.Size() > 64<<10 {
+			r.Fail("%s: log is %d bytes, compaction is not keeping it bounded", n.Name, st.Size())
+		} else {
+			r.Note("%s log: %d bytes after %d acknowledged writes", n.Name, st.Size(), r.acked())
+		}
 	}
 }
 

@@ -60,13 +60,15 @@ struct WalScan {
 
 // Read-only scan. Calls `fn` for each valid record in order. Does not modify
 // the file. A missing file scans as empty.
-WalScan wal_scan(const char *path, const std::function<void(const WalRecord &)> &fn);
+WalScan wal_scan(const char *path, const std::function<void(const WalRecord &)> &fn,
+                 bool compacted = false);
 
 // Recover and open for appending: scans `path` (feeding each record to
 // `replay`), truncates a torn tail, and positions for append. Aborts the
 // process on corruption. Creates the file (and fsyncs its directory) if absent.
+// `compacted` (Raft) lets the log start at any index rather than 1.
 WalScan wal_open(const char *path, WalFsync mode,
-                 const std::function<void(const WalRecord &)> &replay);
+                 const std::function<void(const WalRecord &)> &replay, bool compacted = false);
 void wal_close();
 
 // Buffer one command for the log and return its index. No I/O happens here.
@@ -77,6 +79,12 @@ uint64_t wal_append(const std::vector<std::string> &cmd, uint64_t term = 0,
 // Raft only: discard the record at `index` and everything after it, durably.
 // False if `index` is more than one past the end of the log.
 bool wal_truncate_from(uint64_t index);
+
+// Raft only. Both replace the file atomically and durably (write, fsync, rename).
+// compact: forget records before `keep_from`, which becomes the first one.
+bool wal_compact(uint64_t keep_from);
+// reset: forget everything; the log is then one marker record at (index, term).
+void wal_reset(uint64_t index, uint64_t term);
 
 // Call once per event-loop batch, BEFORE sending responses for it.
 // Writes buffered records to the file and, in WAL_FSYNC_ALWAYS mode, fsyncs.

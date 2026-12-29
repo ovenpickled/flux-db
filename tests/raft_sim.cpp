@@ -50,12 +50,38 @@ struct Failure { std::string what; };
 struct SimNode {
   std::unique_ptr<raft::Node> node;   // null while crashed
   raft::HardState disk_hs;
-  std::vector<Entry> disk_log;
+  raft::SnapshotMeta disk_snap;
+  uint64_t disk_state = 0;            // the state machine saved in the snapshot
+  std::vector<Entry> disk_log;        // once compacted, [0] is a position marker
   uint64_t applied = 0;               // volatile: reset by a crash
+  uint64_t state = 0;                 // hash chain of every applied entry
   uint64_t max_term_seen = 0;
 };
 
-struct Stats { uint64_t committed = 0, reads = 0, crashes = 0, partitions = 0, terms = 0; };
+struct Stats {
+  uint64_t committed = 0, reads = 0, crashes = 0, partitions = 0, terms = 0;
+  uint64_t compactions = 0, installs = 0;
+};
+
+uint64_t mix(uint64_t state, const Entry &e) {
+  uint64_t h = state ^ (e.term * 0x9E3779B97F4A7C15ull);
+  for (unsigned char c : e.data) h = (h ^ c) * 0x100000001b3ull;
+  return (h ^ (h >> 29)) * 0xBF58476D1CE4E5B9ull + e.index;
+}
+
+// does `log` (stored or in memory) hold this entry?
+bool holds(const std::vector<Entry> &log, uint64_t index, uint64_t term) {
+  if (log.empty() || index < log[0].index || index > log.back().index) return false;
+  return log[index - log[0].index].term == term;
+}
+
+Entry marker(const raft::SnapshotMeta &at) {
+  Entry e;
+  e.index = at.index;
+  e.term = at.term;
+  e.type = raft::ENTRY_NOOP;
+  return e;
+}
 
 class Sim {
  public:
@@ -111,8 +137,13 @@ class Sim {
 #ifdef RAFT_MUTANT_FORGET_VOTE
     hs.voted_for = 0;
 #endif
-    s.node.reset(new raft::Node(cfg, hs, s.disk_log));
-    s.applied = 0;
+    cfg.snapshot_retry_ticks = 20;
+    raft::Recovered r = raft::recover(s.disk_snap, s.disk_log);
+    if (!r.ok) fail("n" + std::to_string(i) + " cannot recover its storage");
+    if (r.reset_log) s.disk_log.assign(1, marker(s.disk_snap));
+    s.node.reset(new raft::Node(cfg, hs, r.log, s.disk_snap, r.base));
+    s.applied = s.disk_snap.index;
+    s.state = s.disk_state;
   }
 
   void crash(NodeId i) {
@@ -194,14 +225,36 @@ class Sim {
         if (rd.hard_state.term < s.disk_hs.term) fail("term went backwards");
         s.disk_hs = rd.hard_state;
       }
+      if (rd.has_snapshot) {
+        uint64_t at = rd.snapshot.index;
+        uint64_t state = strtoull(rd.snapshot_data.c_str(), NULL, 10);
+        if (at <= s.applied) fail("n" + std::to_string(i) + " snapshot rewinds its state");
+        if (at > committed_.size() || state != states_[at - 1])
+          fail("n" + std::to_string(i) + " received a snapshot with the wrong contents");
+        s.disk_snap = rd.snapshot;
+        s.disk_state = state;
+        if (faulty && rng_.chance(20)) { crash(i); return; }       // before the log is replaced
+        s.disk_log.assign(1, marker(rd.snapshot));
+        s.applied = at;
+        s.state = state;
+        stats_.installs++;
+        trace("n%u installs a snapshot at %llu", i, (unsigned long long)at);
+      }
       if (!rd.entries.empty()) {
         uint64_t first = rd.entries[0].index;
-        if (first > s.disk_log.size() + 1) fail("gap in persisted log");
-        s.disk_log.resize(first - 1);
+        uint64_t start = s.disk_log.empty() ? 1 : s.disk_log[0].index;
+        if (first < start || first > start + s.disk_log.size()) fail("gap in persisted log");
+        s.disk_log.resize(first - start);
         s.disk_log.insert(s.disk_log.end(), rd.entries.begin(), rd.entries.end());
       }
       if (faulty && rng_.chance(1)) { crash(i); return; }         // before send
-      for (const Message &m : rd.messages) send(m, faulty);
+      for (Message &m : rd.messages) {
+        if (m.type == MsgType::Snapshot) {
+          if (m.log_index != s.disk_snap.index) fail("asked to send a snapshot it has not saved");
+          m.snapshot = std::to_string(s.disk_state);
+        }
+        send(m, faulty);
+      }
       for (const Entry &e : rd.committed) apply(i, e);
       for (const raft::ReadState &r : rd.reads) {
         if (r.index < read_floor_.at(r.ctx))
@@ -211,13 +264,29 @@ class Sim {
       }
       s.node->advance();
     }
+    if (faulty && s.node && s.applied > s.disk_snap.index && rng_.chance(20)) compact(i);
+  }
+
+  void compact(NodeId i) {
+    SimNode &s = nodes_[i];
+    s.node->compact(s.applied, rng_.below(4));
+    s.disk_snap = s.node->snapshot();
+    s.disk_state = s.state;
+    stats_.compactions++;
+    if (rng_.chance(20)) { crash(i); return; }         // before the log is cut
+    uint64_t cut = s.node->base().index;
+    if (cut > s.disk_log[0].index)
+      s.disk_log.erase(s.disk_log.begin(), s.disk_log.begin() + (cut - s.disk_log[0].index));
   }
 
   void apply(NodeId i, const Entry &e) {
     SimNode &s = nodes_[i];
     if (e.index != s.applied + 1) fail("n" + std::to_string(i) + " applied out of order");
     s.applied = e.index;
+    s.state = mix(s.state, e);
     if (e.index <= committed_.size()) {
+      if (s.state != states_[e.index - 1])
+        fail("state machine safety: n" + std::to_string(i) + " diverged by index " + std::to_string(e.index));
       const Entry &c = committed_[e.index - 1];
       if (c.term != e.term || c.data != e.data)
         fail("state machine safety: n" + std::to_string(i) + " applied a different entry at index " +
@@ -227,13 +296,13 @@ class Sim {
     if (e.index != committed_.size() + 1) fail("commit skipped an index");
     size_t durable = 0;
     for (NodeId p = 1; p <= n_; ++p) {
-      const std::vector<Entry> &l = nodes_[p].disk_log;
-      if (l.size() >= e.index && l[e.index - 1].term == e.term) durable++;
+      if (nodes_[p].disk_snap.index >= e.index || holds(nodes_[p].disk_log, e.index, e.term)) durable++;
     }
     if (durable < n_ / 2 + 1)
       fail("index " + std::to_string(e.index) + " committed but durable on only " +
            std::to_string(durable) + " node(s)");
     committed_.push_back(e);
+    states_.push_back(s.state);
     commit_term_.push_back(s.node->term());
     trace("commit %llu (term %llu) on n%u", (unsigned long long)e.index,
           (unsigned long long)e.term, i);
@@ -266,6 +335,7 @@ class Sim {
       leaders_[nd->term()] = i;
       trace("n%u is leader of term %llu", i, (unsigned long long)nd->term());
       for (size_t k = 0; k < committed_.size(); ++k) {
+        if (k + 1 < nd->base().index) continue;        // compacted: it is in the snapshot
         if (commit_term_[k] < nd->term() && nd->term_at(k + 1) != committed_[k].term)
           fail("leader n" + std::to_string(i) + " is missing committed index " + std::to_string(k + 1));
       }
@@ -277,11 +347,13 @@ class Sim {
       for (NodeId b = a + 1; b <= n_; ++b) {
         if (!nodes_[a].node || !nodes_[b].node) continue;
         const std::vector<Entry> &x = nodes_[a].node->log(), &y = nodes_[b].node->log();
-        size_t k = std::min(x.size(), y.size());
-        while (k > 0 && x[k - 1].term != y[k - 1].term) --k;
-        for (size_t j = 0; j < k; ++j) {
-          if (x[j].term != y[j].term || x[j].data != y[j].data)
-            fail("log matching violated at index " + std::to_string(j + 1));
+        uint64_t lo = std::max(nodes_[a].node->base().index, nodes_[b].node->base().index) + 1;
+        uint64_t hi = std::min(nodes_[a].node->last_index(), nodes_[b].node->last_index());
+        uint64_t xs = nodes_[a].node->base().index + 1, ys = nodes_[b].node->base().index + 1;
+        while (hi >= lo && x[hi - xs].term != y[hi - ys].term) --hi;
+        for (uint64_t j = lo; j <= hi; ++j) {
+          if (x[j - xs].term != y[j - ys].term || x[j - xs].data != y[j - ys].data)
+            fail("log matching violated at index " + std::to_string(j));
         }
       }
     }
@@ -335,6 +407,7 @@ class Sim {
   std::map<uint64_t, uint64_t> read_floor_;
   std::vector<Entry> committed_;
   std::vector<uint64_t> commit_term_;                          // term when first seen committed
+  std::vector<uint64_t> states_;                               // state after each committed entry
   Stats stats_;
 };
 
@@ -364,6 +437,8 @@ int main(int argc, char **argv) {
       total.crashes += s.crashes;
       total.partitions += s.partitions;
       total.terms += s.terms;
+      total.compactions += s.compactions;
+      total.installs += s.installs;
     } catch (const Failure &f) {
       printf("FAIL seed %llu (%u nodes): %s\n", (unsigned long long)seed, n, f.what.c_str());
       printf("replay: %s --seed %llu --steps %u --trace\n", argv[0], (unsigned long long)seed, steps);
@@ -371,9 +446,10 @@ int main(int argc, char **argv) {
     }
   }
   printf("ok: %llu seeds | %llu entries committed, %llu reads, %llu leader terms, "
-         "%llu crashes, %llu partitions\n",
+         "%llu crashes, %llu partitions, %llu compactions, %llu snapshot installs\n",
          (unsigned long long)seeds, (unsigned long long)total.committed,
          (unsigned long long)total.reads, (unsigned long long)total.terms,
-         (unsigned long long)total.crashes, (unsigned long long)total.partitions);
+         (unsigned long long)total.crashes, (unsigned long long)total.partitions,
+         (unsigned long long)total.compactions, (unsigned long long)total.installs);
   return 0;
 }

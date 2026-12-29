@@ -478,6 +478,38 @@ static void test_truncate_suffix_then_append() {
   assert(!s.corrupt && got.size() == 201 && got[199][2] == "new" && got[200].empty());
 }
 
+static std::vector<uint64_t> indexes_in(const std::string &path) {
+  std::vector<uint64_t> out;
+  WalScan s = wal_scan(path.c_str(), [&](const WalRecord &r) { out.push_back(r.index); }, true);
+  assert(!s.corrupt && !s.torn_tail);
+  return out;
+}
+
+static void test_compact_then_append_and_reopen() {
+  std::string path = new_path();
+  wal_open(path.c_str(), WAL_FSYNC_NO, nullptr, true);
+  for (int i = 1; i <= 1000; ++i) wal_append({"set", "k", std::to_string(i)}, 1);
+  assert(wal_compact(700));
+  assert(wal_compact(701));                       // compacting twice is fine
+  assert(!wal_compact(1002));
+  assert(wal_append({"set", "k", "v"}, 2) == 1001);
+  wal_sync_point();
+  WalCursor cur;
+  assert(!wal_cursor_open(700, cur) && wal_cursor_open(900, cur));
+  assert(wal_truncate_from(950) && wal_last_index() == 949);
+  wal_close();
+  std::vector<uint64_t> got = indexes_in(path);
+  assert(got.front() == 701 && got.back() == 949 && got.size() == 249);
+  assert(wal_scan(path.c_str(), nullptr).corrupt);  // standalone mode refuses it
+  wal_open(path.c_str(), WAL_FSYNC_NO, nullptr, true);
+  assert(wal_last_index() == 949);
+  wal_reset(5000, 7);
+  assert(wal_append({"del", "k"}, 7) == 5001);
+  wal_close();
+  got = indexes_in(path);
+  assert(got.size() == 2 && got[0] == 5000 && got[1] == 5001);
+}
+
 int main() {
   char tmpl[] = "/tmp/fluxwal.XXXXXX";
   assert(mkdtemp(tmpl));
@@ -505,6 +537,7 @@ int main() {
   test_bad_length_mid_file_is_fatal();
   test_zero_filled_tail_is_torn();
   test_truncate_suffix_then_append();
+  test_compact_then_append_and_reopen();
 
   std::string cmd = "rm -rf " + g_dir;
   if (system(cmd.c_str()) != 0) {}

@@ -9,12 +9,40 @@
 
 namespace raft {
 
-Node::Node(const Config &cfg, const HardState &hs, const std::vector<Entry> &log)
-    : cfg_(cfg), rng_(cfg.seed), term_(hs.term), voted_for_(hs.voted_for), log_(log) {
+Recovered recover(const SnapshotMeta &snapshot, const std::vector<Entry> &records) {
+  Recovered r;
+  size_t first = 0;
+  if (!records.empty() && records[0].index > 1) {
+    r.base.index = records[0].index;
+    r.base.term = records[0].term;
+    first = 1;
+  }
+  if (r.base.index > snapshot.index) return r;   // entries are gone and nothing covers them
+  r.log.assign(records.begin() + first, records.end());
+  uint64_t last = r.base.index + r.log.size();
+  uint64_t term = 0;
+  if (snapshot.index == r.base.index) term = r.base.term;
+  else if (snapshot.index <= last) term = r.log[snapshot.index - r.base.index - 1].term;
+  // a crash between saving a received snapshot and replacing the log
+  if (snapshot.index > 0 && (snapshot.index > last || term != snapshot.term)) {
+    r.reset_log = true;
+    r.base = snapshot;
+    r.log.clear();
+  }
+  r.ok = true;
+  return r;
+}
+
+Node::Node(const Config &cfg, const HardState &hs, const std::vector<Entry> &log,
+           const SnapshotMeta &snapshot, const SnapshotMeta &base)
+    : cfg_(cfg), rng_(cfg.seed), term_(hs.term), voted_for_(hs.voted_for), log_(log),
+      base_(base), snap_(snapshot) {
   assert(cfg_.id != 0);
   assert(cfg_.heartbeat_ticks > 0 && cfg_.election_ticks > cfg_.heartbeat_ticks);
   assert(cfg_.max_batch > 0);
-  for (size_t i = 0; i < log_.size(); ++i) assert(log_[i].index == i + 1);
+  for (size_t i = 0; i < log_.size(); ++i) assert(log_[i].index == base_.index + 1 + i);
+  assert(base_.index <= snap_.index && snap_.index <= last_index());
+  commit_ = applied_ = snap_.index;       // a snapshot only ever covers applied entries
   for (NodeId p : cfg_.peers) {
     if (p == cfg_.id) continue;
     Peer peer;
@@ -22,7 +50,7 @@ Node::Node(const Config &cfg, const HardState &hs, const std::vector<Entry> &log
     peers_.push_back(peer);
   }
   assert(peers_.size() + 1 == cfg_.peers.size());
-  persisted_ = persisting_ = log_.size();
+  persisted_ = persisting_ = last_index();
   saved_ = hs;
   reset_timer();
 }
@@ -48,8 +76,9 @@ void Node::reset_timer() {
 }
 
 uint64_t Node::term_at(uint64_t index) const {
-  if (index == 0 || index > log_.size()) return 0;
-  return log_[index - 1].term;
+  if (index == base_.index) return base_.term;
+  if (index < base_.index || index > last_index()) return 0;
+  return entry(index).term;
 }
 
 bool Node::log_up_to_date(uint64_t index, uint64_t term) const {
@@ -122,6 +151,7 @@ void Node::become_leader() {
     p.match = 0;
     p.seq_acked = 0;
     p.active = false;
+    p.snapshot_wait = 0;
   }
   // Entries from older terms only commit once an entry of this term does (5.4.2).
   append_local(ENTRY_NOOP, std::string());
@@ -155,12 +185,17 @@ Message Node::make_append(const Peer &p) const {
   m.log_term = term_at(p.next - 1);
   m.commit = commit_;
   m.seq = seq_;
+  if (p.next <= base_.index) {          // heartbeat while the snapshot is on its way
+    m.log_index = base_.index;
+    m.log_term = base_.term;
+    return m;
+  }
   uint64_t end = std::min<uint64_t>(last_index(), p.next - 1 + cfg_.max_batch);
   size_t bytes = 0;
   for (uint64_t i = p.next; i <= end; ++i) {
-    bytes += log_[i - 1].data.size();
+    bytes += entry(i).data.size();
     if (!m.entries.empty() && bytes > cfg_.max_batch_bytes) break;
-    m.entries.push_back(log_[i - 1]);
+    m.entries.push_back(entry(i));
   }
   return m;
 }
@@ -238,6 +273,9 @@ void Node::tick() {
       return;
     }
   }
+  for (Peer &p : peers_) {
+    if (p.snapshot_wait > 0) p.snapshot_wait--;
+  }
   if (++heartbeat_elapsed_ >= cfg_.heartbeat_ticks) {
     heartbeat_elapsed_ = 0;
     broadcast();
@@ -253,10 +291,10 @@ void Node::step(const Message &m) {
     if (vote_request && leader_ != 0 && elapsed_ < cfg_.election_ticks) return;
     // A pre-vote, or a granted reply to one, names a term nobody is in yet.
     bool hypothetical = m.type == MsgType::PreVote || (m.type == MsgType::PreVoteResp && m.ok);
-    if (!hypothetical) become_follower(m.term, m.type == MsgType::Append ? m.from : 0);
+    if (!hypothetical) become_follower(m.term, m.type == MsgType::Append || m.type == MsgType::Snapshot ? m.from : 0);
   } else if (m.term < term_) {
     // Tell a stale sender about the newer term.
-    if (m.type == MsgType::Append) msgs_.push_back(make(MsgType::AppendResp, m.from, term_));
+    if (m.type == MsgType::Append || m.type == MsgType::Snapshot) msgs_.push_back(make(MsgType::AppendResp, m.from, term_));
     if (m.type == MsgType::PreVote) msgs_.push_back(make(MsgType::PreVoteResp, m.from, term_));
     return;
   }
@@ -268,6 +306,7 @@ void Node::step(const Message &m) {
     case MsgType::VoteResp:    handle_vote_response(m); break;
     case MsgType::Append:      handle_append(m); break;
     case MsgType::AppendResp:  handle_append_response(m); break;
+    case MsgType::Snapshot:    handle_snapshot(m); break;
   }
 }
 
@@ -309,7 +348,8 @@ void Node::handle_append(const Message &m) {
   Message r = make(MsgType::AppendResp, m.from, term_);
   r.seq = m.seq;
   uint64_t prev = m.log_index;
-  if (prev > last_index() || term_at(prev) != m.log_term) {
+  // Below our base everything is committed, so it matches by definition.
+  if (prev >= base_.index && (prev > last_index() || term_at(prev) != m.log_term)) {
     r.log_index = prev;
     if (prev > last_index()) {
       r.hint = last_index() + 1;
@@ -323,6 +363,7 @@ void Node::handle_append(const Message &m) {
   }
 
   for (const Entry &e : m.entries) {
+    if (e.index <= base_.index) continue;
 #ifdef RAFT_MUTANT_ALWAYS_TRUNCATE
     if (e.index <= last_index()) {
 #else
@@ -330,7 +371,7 @@ void Node::handle_append(const Message &m) {
 #endif
       // A conflict: drop it and everything after. A delayed Append that merely
       // repeats entries we already have must never shorten the log.
-      log_.resize(e.index - 1);
+      log_.resize(e.index - base_.index - 1);
     }
     if (e.index == last_index() + 1) {
       log_.push_back(e);
@@ -338,9 +379,55 @@ void Node::handle_append(const Message &m) {
     }
   }
   r.ok = true;
-  r.match = prev + m.entries.size();
+  r.match = std::max<uint64_t>(prev + m.entries.size(), base_.index);
   commit_ = std::max(commit_, std::min(m.commit, r.match));
   msgs_.push_back(r);
+}
+
+void Node::handle_snapshot(const Message &m) {
+  assert(role_ != Role::Leader);
+  if (role_ != Role::Follower) become_follower(term_, m.from);
+  leader_ = m.from;
+  elapsed_ = 0;
+
+  Message r = make(MsgType::AppendResp, m.from, term_);
+  r.seq = m.seq;
+  r.ok = true;
+  r.match = m.log_index;
+#ifndef RAFT_MUTANT_SNAPSHOT_REWINDS
+  if (m.log_index <= commit_) {          // old or repeated: never go backwards
+    r.match = commit_;
+  } else
+#endif
+  if (term_at(m.log_index) == m.log_term) {
+    commit_ = std::max(commit_, m.log_index);   // we have the entries: just apply them
+  } else {
+    log_.clear();
+    base_.index = m.log_index;
+    base_.term = m.log_term;
+    snap_ = base_;
+    commit_ = applied_ = persisted_ = persisting_ = m.log_index;
+    unstable_ = 0;
+    install_ = true;
+    install_data_ = m.snapshot;
+  }
+  msgs_.push_back(r);
+}
+
+void Node::compact(uint64_t index, uint64_t keep) {
+  assert(index <= applied_ && index <= persisted_);
+  if (index <= snap_.index) return;
+  snap_.term = term_at(index);
+#ifdef RAFT_MUTANT_WRONG_SNAPSHOT_TERM
+  snap_.term = term_;
+#endif
+  snap_.index = index;
+  uint64_t cut = index > keep ? index - keep : 0;
+  if (cut <= base_.index) return;
+  uint64_t cut_term = cut == index ? snap_.term : term_at(cut);
+  log_.erase(log_.begin(), log_.begin() + (cut - base_.index));
+  base_.index = cut;
+  base_.term = cut_term;
 }
 
 void Node::handle_append_response(const Message &m) {
@@ -353,6 +440,7 @@ void Node::handle_append_response(const Message &m) {
       if (m.match > p.match) {
         p.match = m.match;
         p.next = std::max(p.next, m.match + 1);
+        if (p.match >= base_.index) p.snapshot_wait = 0;
         if (maybe_commit()) broadcast();
         if (p.next <= last_index()) p.send = true;
       }
@@ -369,7 +457,7 @@ void Node::handle_append_response(const Message &m) {
 
 bool Node::has_ready() const {
   if (term_ != saved_.term || voted_for_ != saved_.voted_for) return true;
-  if (unstable_ != 0 || !msgs_.empty() || !ready_reads_.empty()) return true;
+  if (install_ || unstable_ != 0 || !msgs_.empty() || !ready_reads_.empty()) return true;
   if (commit_ > applied_) return true;
   for (const Peer &p : peers_) {
     if (p.send) return true;
@@ -385,8 +473,14 @@ Ready Node::take_ready() {
     rd.save_hard_state = true;
     rd.hard_state = saved_;
   }
+  if (install_) {
+    install_ = false;
+    rd.has_snapshot = true;
+    rd.snapshot = snap_;
+    rd.snapshot_data.swap(install_data_);
+  }
   if (unstable_ != 0) {
-    for (uint64_t i = unstable_; i <= last_index(); ++i) rd.entries.push_back(log_[i - 1]);
+    for (uint64_t i = unstable_; i <= last_index(); ++i) rd.entries.push_back(entry(i));
     unstable_ = 0;
   }
   persisting_ = last_index();
@@ -394,6 +488,17 @@ Ready Node::take_ready() {
   rd.messages.swap(msgs_);
   for (Peer &p : peers_) {
     if (p.send && role_ == Role::Leader) {
+      if (p.next <= base_.index && p.snapshot_wait == 0) {
+        // the entries it needs are compacted away
+        Message m = make(MsgType::Snapshot, p.id, term_);
+        m.log_index = snap_.index;
+        m.log_term = snap_.term;
+        m.seq = seq_;
+        rd.messages.push_back(m);
+        p.snapshot_wait = cfg_.snapshot_retry_ticks;
+        p.send = false;
+        continue;
+      }
       rd.messages.push_back(make_append(p));
       // Pipeline: assume it arrives, so the next batch doesn't resend these. A
       // lost message makes the follower reject the next one, which rewinds us.
@@ -401,7 +506,7 @@ Ready Node::take_ready() {
     }
     p.send = false;
   }
-  while (applied_ < commit_) rd.committed.push_back(log_[applied_++]);
+  while (applied_ < commit_) rd.committed.push_back(entry(++applied_));
   rd.reads.swap(ready_reads_);
   return rd;
 }

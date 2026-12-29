@@ -7,6 +7,7 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -127,6 +128,11 @@ func runOnce(parent context.Context, sc Scenario, cfg Config, seed int64, attemp
 		return nil, err
 	}
 	defer cl.Shutdown()
+	if sc.SnapshotEvery > 0 {
+		for _, n := range cl.Nodes {
+			n.Extra = append(n.Extra, "--raft-snapshot-entries", strconv.Itoa(sc.SnapshotEvery))
+		}
+	}
 	if err := cl.Start(); err != nil {
 		return nil, fmt.Errorf("starting the cluster: %w", err)
 	}

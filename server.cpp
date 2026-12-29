@@ -142,6 +142,7 @@ struct Conn {
 	raft::NodeId raft_peer = 0;
 	uint32_t pending_writes = 0; // replies still waiting for a commit
 	uint32_t pending_reads = 0;  // replies still waiting for a ReadIndex round
+	std::string snap_buf;        // is_raft_in: snapshot chunks received so far
 
 	//buffered input and output
 	Buffer incoming;     //data to be parsed by the application
@@ -257,6 +258,13 @@ static struct {
   raft::NodeId last_leader = 0;
   uint64_t leader_changes = 0;
   std::vector<std::pair<int, uint64_t>> resume;   // conns with a reply to flush
+  uint64_t snapshot_entries = 10000;   // take one every this many applied entries
+  uint64_t snapshot_bytes = 64 << 20;  // ...or this much log (0: off)
+  uint64_t log_bytes_mark = 0;         // WAL bytes written as of the last snapshot
+  uint64_t snapshot_size = 0;
+  uint64_t snapshots_taken = 0;
+  uint64_t snapshots_installed = 0;
+  double snapshot_seconds = 0;         // how long the last one stalled the loop
 } g_raft;
 
 static bool raft_on() { return g_raft.node != NULL; }
@@ -1634,6 +1642,18 @@ static std::string render_metrics() {
     w.sample("fluxdb_raft_applied_index", none, g_raft.applied);
     w.family("fluxdb_raft_leader_changes_total", "Times this node saw a new leader.", "counter");
     w.sample("fluxdb_raft_leader_changes_total", none, g_raft.leader_changes);
+    w.family("fluxdb_raft_log_entries", "Entries held in the log (bounded by snapshots).", "gauge");
+    w.sample("fluxdb_raft_log_entries", none, g_raft.node->last_index() - g_raft.node->base().index);
+    w.family("fluxdb_raft_snapshot_index", "Log index covered by the latest snapshot.", "gauge");
+    w.sample("fluxdb_raft_snapshot_index", none, g_raft.node->snapshot().index);
+    w.family("fluxdb_raft_snapshot_bytes", "Size of the latest snapshot.", "gauge");
+    w.sample("fluxdb_raft_snapshot_bytes", none, g_raft.snapshot_size);
+    w.family("fluxdb_raft_snapshot_duration_seconds", "Time the last snapshot stalled the server.", "gauge");
+    w.sample("fluxdb_raft_snapshot_duration_seconds", none, g_raft.snapshot_seconds);
+    w.family("fluxdb_raft_snapshots_taken_total", "Snapshots this node created.", "counter");
+    w.sample("fluxdb_raft_snapshots_taken_total", none, g_raft.snapshots_taken);
+    w.family("fluxdb_raft_snapshots_installed_total", "Snapshots received from a leader.", "counter");
+    w.sample("fluxdb_raft_snapshots_installed_total", none, g_raft.snapshots_installed);
     w.family("fluxdb_raft_pending_writes", "Writes waiting to be committed.", "gauge");
     w.sample("fluxdb_raft_pending_writes", none, (uint64_t)g_raft.writes.size());
   }
@@ -1935,6 +1955,155 @@ static void raft_finish(const PendingOp &op, bool is_write, const Buffer &body) 
   g_raft.resume.push_back({op.fd, op.conn_id});
 }
 
+// ---- snapshots: the whole database as bytes ---------------------------------
+
+static void snap_put(std::string &b, const void *p, size_t n) { b.append((const char *)p, n); }
+static void snap_put_str(std::string &b, const char *p, size_t n) {
+  uint32_t len = (uint32_t)n;
+  snap_put(b, &len, 4);
+  b.append(p, n);
+}
+
+static bool cb_member(HNode *node, void *arg) {
+  ZNode *z = container_of(node, ZNode, hmap);
+  std::string &b = *(std::string *)arg;
+  snap_put_str(b, z -> name, z -> len);
+  snap_put(b, &z -> score, 8);
+  return true;
+}
+
+static bool cb_entry(HNode *node, void *arg) {
+  ((std::vector<Entry *> *)arg) -> push_back(container_of(node, Entry, node));
+  return true;
+}
+
+// Runs on the event loop, so its cost is a stall proportional to the data size.
+static std::string serialize_db() {
+  std::vector<Entry *> entries;
+  hm_foreach(&g_data.db, &cb_entry, &entries);
+  std::string b;
+  uint64_t count = entries.size();
+  snap_put(b, &count, 8);
+  for (Entry *ent : entries) {
+    uint8_t type = (uint8_t)ent -> type;
+    snap_put(b, &type, 1);
+    snap_put_str(b, ent -> key.data(), ent -> key.size());
+    snap_put(b, &ent -> expire_wall_ms, 8);
+    if (ent -> type == T_ZSET) {
+      uint64_t members = hm_size(&ent -> zset.hmap);
+      snap_put(b, &members, 8);
+      hm_foreach(&ent -> zset.hmap, &cb_member, &b);
+    } else {
+      snap_put_str(b, ent -> str.data(), ent -> str.size());
+    }
+  }
+  return b;
+}
+
+static void clear_db() {
+  std::vector<Entry *> entries;
+  hm_foreach(&g_data.db, &cb_entry, &entries);
+  hm_clear(&g_data.db);
+  for (Entry *ent : entries) entry_del(ent);
+}
+
+struct SnapReader {
+  const std::string &b;
+  size_t pos;
+  bool take(void *out, size_t n) {
+    if (b.size() - pos < n) return false;
+    memcpy(out, b.data() + pos, n);
+    pos += n;
+    return true;
+  }
+  bool str(std::string &out) {
+    uint32_t n = 0;
+    if (!take(&n, 4) || b.size() - pos < n) return false;
+    out.assign(b, pos, n);
+    pos += n;
+    return true;
+  }
+};
+
+// replaces the database; false if the payload is malformed
+static bool load_db(const std::string &payload) {
+  clear_db();
+  SnapReader r{payload, 0};
+  uint64_t count = 0;
+  if (!r.take(&count, 8)) return false;
+  for (uint64_t i = 0; i < count; ++i) {
+    uint8_t type = 0;
+    std::string key;
+    int64_t expire = -1;
+    if (!r.take(&type, 1) || (type != T_STR && type != T_ZSET) || !r.str(key) || !r.take(&expire, 8))
+      return false;
+    Entry *ent = entry_new(type);
+    ent -> key.swap(key);
+    ent -> node.hcode = str_hash((uint8_t *)ent -> key.data(), ent -> key.size());
+    hm_insert(&g_data.db, &ent -> node);
+    if (type == T_STR) {
+      if (!r.str(ent -> str)) return false;
+    } else {
+      uint64_t members = 0;
+      if (!r.take(&members, 8)) return false;
+      for (uint64_t m = 0; m < members; ++m) {
+        std::string name;
+        double score = 0;
+        if (!r.str(name) || !r.take(&score, 8)) return false;
+        zset_insert(&ent -> zset, name.data(), name.size(), score);
+      }
+    }
+    if (expire >= 0) {
+      ent -> expire_wall_ms = expire;
+      int64_t ttl = expire - (int64_t)get_wall_msec();
+      entry_set_ttl(ent, ttl > 0 ? ttl : 0);
+    }
+  }
+  return r.pos == payload.size();
+}
+
+// Save the applied state, then drop the log it replaces. Call only when the core
+// has no work outstanding, so that everything applied is also persisted.
+static void raft_maybe_snapshot() {
+  raft::Node &node = *g_raft.node;
+  uint64_t applied = g_raft.applied;
+  if (node.has_ready() || applied <= node.snapshot().index) return;
+  bool by_count = g_raft.snapshot_entries && applied - node.snapshot().index >= g_raft.snapshot_entries;
+  bool by_size = g_raft.snapshot_bytes &&
+                 wal_stats().bytes_written - g_raft.log_bytes_mark >= g_raft.snapshot_bytes;
+  if (!by_count && !by_size) return;
+  uint64_t t0 = get_monotonic_nsec();
+  raft::SnapshotMeta at;
+  at.index = applied;
+  at.term = node.term_at(applied);
+  std::string bytes = raft_snap_encode(at, serialize_db());
+  raft_snap_save(g_raft.dir, bytes);       // durable before any of the log goes
+  // large entries: keep none behind, or the log would not shrink
+  node.compact(applied, by_size ? 0 : g_raft.snapshot_entries / 4);
+  if (node.base().index > 0 && !wal_compact(node.base().index)) die("cannot compact the log");
+  g_raft.log_bytes_mark = wal_stats().bytes_written;
+  g_raft.snapshot_size = bytes.size();
+  g_raft.snapshots_taken++;
+  g_raft.snapshot_seconds = (double)(get_monotonic_nsec() - t0) / 1e9;
+}
+
+static void raft_install_snapshot(const raft::SnapshotMeta &at, const std::string &bytes) {
+  raft::SnapshotMeta got;
+  std::string payload;
+  if (!raft_snap_decode(bytes, &got, &payload) || got.index != at.index) die("bad snapshot");
+  raft_snap_save(g_raft.dir, bytes);
+  wal_reset(at.index, at.term);
+  wal_suppress_append(true);
+  if (!load_db(payload)) die("cannot load snapshot");
+  wal_suppress_append(false);
+  g_raft.applied = at.index;
+  g_raft.log_bytes_mark = wal_stats().bytes_written;
+  g_raft.snapshot_size = bytes.size();
+  g_raft.snapshots_installed++;
+  fprintf(stderr, "[raft] installed snapshot at index %llu (%zu bytes)\n",
+          (unsigned long long)at.index, bytes.size());
+}
+
 static void raft_apply_expire(const std::vector<std::string> &cmd) {
   int64_t deadline = 0;
   if (cmd.size() != 3 || !str2int(cmd[2], deadline)) return;
@@ -2042,10 +2211,25 @@ static void raft_send(const raft::Message &m) {
     if (p.id != m.to) continue;
     uint64_t now = get_monotonic_msec();
     // a silently dead connection (peer moved, cable pulled): dial again
-    if (p.out && now - p.connected_ms > 3000 && now - p.heard_ms > 3000) conn_destroy(p.out);
+    // (but not one still moving a large snapshot)
+    if (p.out && now - p.connected_ms > 3000 && now - p.heard_ms > 3000 &&
+        (p.out -> outgoing.empty() || now - p.out -> last_active_ms > 3000)) {
+      conn_destroy(p.out);
+    }
     if (!p.out && now >= p.next_connect_ms) raft_open_link(p);
     Conn *c = p.out;
     if (!c || c -> outgoing.size() > (8u << 20)) return;
+    if (m.type == raft::MsgType::Snapshot) {
+      std::string bytes;
+      raft::SnapshotMeta at;
+      if (raft_snap_load(g_raft.dir, &bytes) != RAFT_META_OK || !raft_snap_decode(bytes, &at, NULL) ||
+          at.index != m.log_index) {
+        return;                              // the core will ask again
+      }
+      for (size_t pos = 0; pos < bytes.size(); pos += 1u << 20) {
+        buf_append_request(c -> outgoing, {"snapchunk", bytes.substr(pos, 1u << 20)});
+      }
+    }
     buf_append_request(c -> outgoing, {"raft", raft_encode_msg(m)});
     c -> want_write = true;
     if (!c -> connecting) {
@@ -2098,10 +2282,22 @@ static void raft_peer_read(Conn *conn) {
         p.client_addr = cmd[2];
         ok = true;
       }
+    } else if (ok && cmd.size() == 2 && cmd[0] == "snapchunk" && conn -> raft_peer != 0) {
+      conn -> snap_buf += cmd[1];
+      for (RaftPeer &p : g_raft.peers) {
+        if (p.id == conn -> raft_peer) p.heard_ms = get_monotonic_msec();
+      }
     } else if (ok && cmd.size() == 2 && cmd[0] == "raft") {
       raft::Message m;
       ok = conn -> raft_peer != 0 && raft_decode_msg(cmd[1], m) &&
            m.from == conn -> raft_peer && m.to == g_raft.id;
+      if (ok && m.type == raft::MsgType::Snapshot) {
+        raft::SnapshotMeta at;
+        m.snapshot.swap(conn -> snap_buf);
+        ok = raft_snap_decode(m.snapshot, &at, NULL) && at.index == m.log_index &&
+             at.term == m.log_term;
+      }
+      std::string().swap(conn -> snap_buf);
       if (ok) {
         for (RaftPeer &p : g_raft.peers) {
           if (p.id == m.from) p.heard_ms = get_monotonic_msec();
@@ -2217,6 +2413,7 @@ static void raft_drain() {
     while (node.has_ready()) {
       raft::Ready rd = node.take_ready();
       if (rd.save_hard_state) raft_meta_save(g_raft.dir, g_raft.id, rd.hard_state);
+      if (rd.has_snapshot) raft_install_snapshot(rd.snapshot, rd.snapshot_data);
       if (!rd.entries.empty()) {
         uint64_t first = rd.entries[0].index;
         if (first <= wal_last_index() && !wal_truncate_from(first)) die("cannot truncate the log");
@@ -2240,6 +2437,7 @@ static void raft_drain() {
       node.advance();
       raft_fail_stale();
     }
+    raft_maybe_snapshot();
     if (node.leader() != g_raft.last_leader) {
       g_raft.last_leader = node.leader();
       if (node.leader() != 0) g_raft.leader_changes++;
@@ -2296,6 +2494,8 @@ struct Config {
   std::string raft_peers;       // "1=host:port,2=host:port,..." including this node
   std::string advertise;        // client address given out in redirects
   std::string raft_tick_ms = "100";
+  std::string snapshot_entries = "10000";
+  std::string snapshot_bytes = "67108864";
 };
 
 static void usage(const char *prog) {
@@ -2303,7 +2503,8 @@ static void usage(const char *prog) {
     "usage: %s [--port N] [--metrics-port N] [--data-dir DIR] [--fsync always|everysec|no]\n"
     "          [--replicaof HOST:PORT] [--node-id NAME]\n"
     "          [--raft-id N --raft-peers 1=HOST:PORT,2=HOST:PORT,... [--advertise HOST:PORT]\n"
-    "           [--raft-tick-ms N]]     (Raft mode; fsync defaults to always)\n"
+    "           [--raft-tick-ms N] [--raft-snapshot-entries N] [--raft-snapshot-bytes N]]\n"
+    "                                   (Raft mode; fsync defaults to always)\n"
     "  env fallbacks: FLUX_PORT, FLUX_METRICS_PORT, FLUX_DATA_DIR, FLUX_FSYNC, FLUX_REPLICAOF, FLUX_NODE_ID\n"
     "  defaults: --port 1234 --metrics-port 9100 (0 = off) --data-dir . --fsync everysec\n", prog);
 }
@@ -2345,6 +2546,8 @@ static Config parse_config(int argc, char **argv) {
   if (const char *v = getenv("FLUX_RAFT_PEERS")) cfg.raft_peers = v;
   if (const char *v = getenv("FLUX_ADVERTISE")) cfg.advertise = v;
   if (const char *v = getenv("FLUX_RAFT_TICK_MS")) cfg.raft_tick_ms = v;
+  if (const char *v = getenv("FLUX_RAFT_SNAPSHOT_ENTRIES")) cfg.snapshot_entries = v;
+  if (const char *v = getenv("FLUX_RAFT_SNAPSHOT_BYTES")) cfg.snapshot_bytes = v;
   if (const char *v = getenv("FLUX_REPLICAOF")) {
     cfg.replicaof = v;
   }
@@ -2369,6 +2572,10 @@ static Config parse_config(int argc, char **argv) {
       cfg.raft_peers = argv[++i];
     } else if (a == "--advertise" && has_val) {
       cfg.advertise = argv[++i];
+    } else if (a == "--raft-snapshot-entries" && has_val) {
+      cfg.snapshot_entries = argv[++i];
+    } else if (a == "--raft-snapshot-bytes" && has_val) {
+      cfg.snapshot_bytes = argv[++i];
     } else if (a == "--raft-tick-ms" && has_val) {
       cfg.raft_tick_ms = argv[++i];
     } else if (a == "--node-id" && has_val) {
@@ -2485,6 +2692,19 @@ static int raft_start(const Config &cfg) {
   if (mode != WAL_FSYNC_ALWAYS) {
     fprintf(stderr, "[raft] WARNING: without --fsync always, a power loss can lose committed writes\n");
   }
+  if (!parse_u64(cfg.snapshot_entries, g_raft.snapshot_entries)) raft_config_error("bad --raft-snapshot-entries");
+  if (!parse_u64(cfg.snapshot_bytes, g_raft.snapshot_bytes)) raft_config_error("bad --raft-snapshot-bytes");
+
+  raft::SnapshotMeta snap;
+  std::string snap_bytes, payload;
+  RaftMetaStatus have_snap = raft_snap_load(cfg.data_dir, &snap_bytes);
+  if (have_snap == RAFT_META_BAD ||
+      (have_snap == RAFT_META_OK &&
+       (!raft_snap_decode(snap_bytes, &snap, &payload) || !load_db(payload)))) {
+    raft_config_error("%s/raft.snap is damaged; refusing to start", cfg.data_dir.c_str());
+  }
+  if (have_snap == RAFT_META_OK) g_raft.snapshot_size = snap_bytes.size();
+
   std::vector<raft::Entry> log;
   std::string wal_path = cfg.data_dir + "/wal.log";
   wal_open(wal_path.c_str(), mode, [&](const WalRecord &r) {
@@ -2494,16 +2714,20 @@ static int raft_start(const Config &cfg) {
     e.type = r.type;
     if (r.type == WAL_REC_CMD) e.data = raft_encode_cmd(r.cmd);
     log.push_back(e);
-  });
+  }, /*compacted=*/true);
   if (meta == RAFT_META_MISSING) {
-    if (!log.empty()) {
+    if (!log.empty() || have_snap == RAFT_META_OK) {
       raft_config_error("%s holds a non-Raft log; start the Raft cluster on empty data directories",
                         cfg.data_dir.c_str());
     }
     raft_meta_save(cfg.data_dir, rc.id, hs);
   }
   rc.seed = get_monotonic_nsec() ^ ((uint64_t)getpid() << 32) ^ rc.id;
-  g_raft.node = new raft::Node(rc, hs, log);
+  raft::Recovered rec = raft::recover(snap, log);
+  if (!rec.ok) raft_config_error("the log was compacted past the snapshot; refusing to start");
+  if (rec.reset_log) wal_reset(snap.index, snap.term);
+  g_raft.node = new raft::Node(rc, hs, rec.log, snap, rec.base);
+  g_raft.applied = snap.index;
   g_raft.next_tick_ms = get_monotonic_msec() + g_raft.tick_ms;
   return my_port;
 }
