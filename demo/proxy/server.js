@@ -1,266 +1,225 @@
 'use strict';
+// Web front end of the live demo: serves the page and relays commands and chaos
+// actions from browsers to a 3-node cluster (cluster.js) over a WebSocket.
 
-const http = require('http');
 const fs = require('fs');
-const path = require('path');
+const http = require('http');
 const net = require('net');
-const { spawn } = require('child_process');
+const path = require('path');
 const WebSocket = require('ws');
+const { Cluster } = require('./cluster');
 
 const PORT = parseInt(process.env.PORT || '8080', 10);
-const BACKEND_HOST = '127.0.0.1';
-const BACKEND_PORT = parseInt(process.env.BACKEND_PORT || '1234', 10);
-const SERVER_BIN = process.env.SERVER_BIN || path.join(__dirname, '..', 'bin', 'server');
-const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, '..', 'data');
-const AOF_PATH = path.join(DATA_DIR, 'wal.log');   // write-ahead log (was aof.log before M0)
+const MAX_SESSIONS = parseInt(process.env.MAX_GLOBAL_CONNECTIONS || '20', 10);
+const MAX_PER_IP = parseInt(process.env.MAX_CONNECTIONS_PER_IP || '3', 10);
+const IDLE_MS = parseInt(process.env.IDLE_TIMEOUT_MS || String(5 * 60_000), 10);
+const RESET_MS = parseInt(process.env.RESET_INTERVAL_MS || String(30 * 60_000), 10);
+const RATE_WINDOW_MS = 10_000;
+const RATE_MAX = 40;
+const CHAOS_COOLDOWN_MS = 3000;
+const BURST_COOLDOWN_MS = 10_000;
+const BURST_SIZE = 500;
+const MAX_LINE = 512;
+const MAX_TOKEN = 256;
+const MAX_QUEUED = 5;
 
-const MAX_GLOBAL_CONNECTIONS = parseInt(process.env.MAX_GLOBAL_CONNECTIONS || '20', 10);
-const MAX_CONNECTIONS_PER_IP = parseInt(process.env.MAX_CONNECTIONS_PER_IP || '3', 10);
-const IDLE_TIMEOUT_MS = parseInt(process.env.IDLE_TIMEOUT_MS || String(5 * 60 * 1000), 10);
-const RESET_INTERVAL_MS = parseInt(process.env.RESET_INTERVAL_MS || String(30 * 60 * 1000), 10);
-
-const RATE_LIMIT_WINDOW_MS = 10 * 1000;
-const RATE_LIMIT_MAX_CMDS = 40; 
-
-const MAX_LINE_LEN = 512;   
-const MAX_TOKENS = 8;        
-const MAX_TOKEN_LEN = 256;   
-const MAX_ARRAY_ITEMS_SHOWN = 200; 
-const MAX_DECODE_DEPTH = 16;    
-
-const TAG = { NIL: 0, ERR: 1, STR: 2, INT: 3, DBL: 4, ARR: 5 };
-
-function encodeRequest(tokens) {
-  let payloadLen = 4;
-  for (const t of tokens) payloadLen += 4 + Buffer.byteLength(t, 'utf8');
-
-  const buf = Buffer.alloc(4 + payloadLen);
-  let off = 0;
-  buf.writeUInt32LE(payloadLen, off); off += 4;
-  buf.writeUInt32LE(tokens.length, off); off += 4;
-  for (const t of tokens) {
-    const b = Buffer.from(t, 'utf8');
-    buf.writeUInt32LE(b.length, off); off += 4;
-    b.copy(buf, off); off += b.length;
-  }
-  return buf;
-}
-
-function sanitizeForDisplay(str) {
-  let out = '';
-  for (const ch of str) {
-    const code = ch.codePointAt(0);
-    if (code === 0x1b) { out += '\\x1b'; continue; }
-    if (code < 0x20 && code !== 0x0a) { out += `\\x${code.toString(16).padStart(2, '0')}`; continue; }
-    if (code === 0x7f) { out += '\\x7f'; continue; }
-    out += ch;
-  }
-  return out;
-}
-
-function quoteStr(str) {
-  return '"' + sanitizeForDisplay(str).replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
-}
-
-
-function decodeValue(buf, off, depth) {
-  if (depth > MAX_DECODE_DEPTH) throw new Error('response nested too deeply');
-  if (off >= buf.length) throw new Error('truncated response');
-
-  const tag = buf[off];
-  switch (tag) {
-    case TAG.NIL:
-      return { text: '(nil)', next: off + 1 };
-
-    case TAG.ERR: {
-      const code = buf.readInt32LE(off + 1);
-      const len = buf.readUInt32LE(off + 5);
-      const start = off + 9;
-      const msg = buf.toString('utf8', start, start + len);
-      return { text: `(error) [${code}] ${sanitizeForDisplay(msg)}`, next: start + len };
-    }
-
-    case TAG.STR: {
-      const len = buf.readUInt32LE(off + 1);
-      const start = off + 5;
-      const s = buf.toString('utf8', start, start + len);
-      return { text: quoteStr(s), next: start + len };
-    }
-
-    case TAG.INT: {
-      const val = buf.readBigInt64LE(off + 1);
-      return { text: `(integer) ${val.toString()}`, next: off + 9 };
-    }
-
-    case TAG.DBL: {
-      const val = buf.readDoubleLE(off + 1);
-      return { text: `(double) ${val}`, next: off + 9 };
-    }
-
-    case TAG.ARR: {
-      const n = buf.readUInt32LE(off + 1);
-      let cur = off + 5;
-      if (n === 0) return { text: '(empty array)', next: cur };
-      const lines = [];
-      const shown = Math.min(n, MAX_ARRAY_ITEMS_SHOWN);
-      for (let i = 0; i < n; i++) {
-        const { text, next } = decodeValue(buf, cur, depth + 1);
-        cur = next;
-        if (i < shown) lines.push(`${i + 1}) ${text}`);
-      }
-      if (n > shown) lines.push(`... (${n - shown} more items truncated)`);
-      return { text: lines.join('\n'), next: cur };
-    }
-
-    default:
-      throw new Error(`unknown tag byte ${tag}`);
-  }
-}
-
-function decodeResponse(buf) {
-  const { text } = decodeValue(buf, 0, 0);
-  return text;
-}
+const log = (...args) => console.log(new Date().toISOString(), ...args);
 
 const COMMANDS = {
-  get: { argc: 2, usage: 'get <key>' },
-  set: { argc: 3, usage: 'set <key> <value>' },
-  del: { argc: 2, usage: 'del <key>' },
-  pexpire: { argc: 3, usage: 'pexpire <key> <ms>' },
-  pttl: { argc: 2, usage: 'pttl <key>' },
-  keys: { argc: 1, usage: 'keys' },
-  zadd: { argc: 4, usage: 'zadd <key> <score> <member>' },
-  zrem: { argc: 3, usage: 'zrem <key> <member>' },
-  zscore: { argc: 3, usage: 'zscore <key> <member>' },
-  zquery: { argc: 6, usage: 'zquery <key> <min_score> <min_member> <offset> <limit>' },
+  get: [2, 'get <key>'],
+  set: [3, 'set <key> <value>'],
+  del: [2, 'del <key>'],
+  append: [3, 'append <key> <value>'],
+  pexpire: [3, 'pexpire <key> <ms>'],
+  pttl: [2, 'pttl <key>'],
+  keys: [1, 'keys'],
+  zadd: [4, 'zadd <key> <score> <member>'],
+  zrem: [3, 'zrem <key> <member>'],
+  zscore: [3, 'zscore <key> <member>'],
+  zquery: [6, 'zquery <key> <min_score> <min_member> <offset> <limit>'],
+  role: [1, 'role'],
 };
-
-const HELP_TEXT = [
-  'Commands (same protocol the real client.cpp speaks, live against the actual server):',
-  ...Object.values(COMMANDS).map((c) => '  ' + c.usage),
+const HELP = [
+  'Commands, sent to a real 3-node Raft cluster:',
+  ...Object.values(COMMANDS).map(([, usage]) => `  ${usage}`),
   '',
-  'Try:',
-  '  set greeting "hello world"',
-  '  get greeting',
-  '  zadd leaderboard 100 alice',
-  '  zadd leaderboard 250 bob',
-  '  zquery leaderboard 0 "" 0 10',
-  '',
-  'Note: this is a shared public demo. Data may be wiped periodically and is not private.',
+  'Try: set greeting "hello world", kill the leader, then: get greeting',
 ].join('\n');
 
 function tokenize(line) {
   const tokens = [];
-  let i = 0;
-  const n = line.length;
-  while (i < n) {
-    while (i < n && /\s/.test(line[i])) i++;
-    if (i >= n) break;
-    let tok = '';
-    if (line[i] === '"') {
-      i++;
-      while (i < n && line[i] !== '"') {
-        if (line[i] === '\\' && i + 1 < n) { tok += line[i + 1]; i += 2; }
-        else { tok += line[i]; i++; }
-      }
-      i++; 
-    } else {
-      while (i < n && !/\s/.test(line[i])) { tok += line[i]; i++; }
-    }
-    tokens.push(tok);
-    if (tokens.length > MAX_TOKENS) break;
+  const re = /"((?:\\.|[^"\\])*)"?|(\S+)/g;
+  let m;
+  while ((m = re.exec(line)) !== null && tokens.length <= 8) {
+    tokens.push(m[1] !== undefined ? m[1].replace(/\\(.)/g, '$1') : m[2]);
   }
   return tokens;
 }
 
-let backendChild = null;
-let backendReady = false;
-let crashCount = 0;
-let wipeAofOnRestart = false;
-let shuttingDown = false;
+const cluster = new Cluster(log);
+const sessions = new Set();
+const perIp = new Map();
+const events = [];
+let lastChaos = 0;
+let lastBurst = 0;
+let nextReset = Date.now() + RESET_MS;
 
-function log(...args) {
-  console.log(new Date().toISOString(), ...args);
+function broadcast(message) {
+  const data = JSON.stringify(message);
+  for (const s of sessions) s.sendRaw(data);
 }
 
-function probeBackend(cb) {
-  const sock = net.connect(BACKEND_PORT, BACKEND_HOST);
-  sock.once('connect', () => { sock.destroy(); cb(true); });
-  sock.once('error', () => { sock.destroy(); cb(false); });
-}
+cluster.on('event', (text) => {
+  const event = { type: 'event', at: Date.now(), text };
+  events.push(event);
+  if (events.length > 50) events.shift();
+  log('event:', text);
+  broadcast(event);
+});
+cluster.on('state', (state) => broadcast({ type: 'state', ...state, resetAt: nextReset }));
 
-function waitForBackendReady(deadline) {
-  probeBackend((ok) => {
-    if (ok) {
-      backendReady = true;
-      log('backend ready');
-      return;
-    }
-    if (Date.now() > deadline) {
-      log('backend did not become ready in time');
-      return;
-    }
-    setTimeout(() => waitForBackendReady(deadline), 150);
-  });
-}
-
-function spawnBackend() {
-  if (shuttingDown) return;
-
-  if (wipeAofOnRestart) {
-    try { fs.unlinkSync(AOF_PATH); log('wiped', AOF_PATH); }
-    catch (e) { /* fine if it didn't exist */ }
-    wipeAofOnRestart = false;
+class Session {
+  constructor(ws, ip) {
+    this.ws = ws;
+    this.ip = ip;
+    this.times = [];
+    this.queue = Promise.resolve();
+    this.queued = 0;
+    this.closed = false;
+    sessions.add(this);
+    perIp.set(ip, (perIp.get(ip) || 0) + 1);
+    this.touch();
+    ws.on('message', (data) => this.onMessage(data));
+    ws.on('close', () => this.close());
+    ws.on('error', () => this.close());
+    this.send({ type: 'out', text: HELP, cls: 'sys' });
+    for (const event of events) this.send(event);
+    this.send({ type: 'state', ...cluster.state(), resetAt: nextReset });
   }
 
-  fs.mkdirSync(DATA_DIR, { recursive: true });
+  sendRaw(data) {
+    // a browser that stops reading must not make us buffer without limit
+    if (this.ws.readyState === WebSocket.OPEN && this.ws.bufferedAmount < 1 << 20) this.ws.send(data);
+  }
 
-  log('starting backend:', SERVER_BIN, 'cwd=', DATA_DIR);
-  backendReady = false;
-  const child = spawn(SERVER_BIN, [], { cwd: DATA_DIR, stdio: ['ignore', 'pipe', 'pipe'] });
-  backendChild = child;
-  const startedAt = Date.now();
+  send(message) { this.sendRaw(JSON.stringify(message)); }
 
-  child.stdout.on('data', (d) => process.stdout.write(`[server] ${d}`));
-  child.stderr.on('data', (d) => process.stderr.write(`[server] ${d}`));
+  say(text, cls) { this.send({ type: 'out', text, cls }); }
 
-  child.on('exit', (code, signal) => {
-    log(`backend exited (code=${code}, signal=${signal})`);
-    backendReady = false;
-    backendChild = null;
+  touch() {
+    clearTimeout(this.idle);
+    this.idle = setTimeout(() => {
+      this.say('(closing idle connection)', 'sys');
+      this.close();
+    }, IDLE_MS);
+  }
 
-    for (const client of activeSessions) client.notifyBackendDown();
+  limited() {
+    const now = Date.now();
+    this.times = this.times.filter((t) => now - t < RATE_WINDOW_MS);
+    if (this.times.length >= RATE_MAX) return true;
+    this.times.push(now);
+    return false;
+  }
 
-    if (shuttingDown) return;
+  onMessage(data) {
+    this.touch();
+    let msg;
+    try { msg = JSON.parse(data.toString('utf8')); } catch { return; }
+    if (!msg || typeof msg !== 'object') return;
+    if (this.limited()) { this.say('(rate limit exceeded, slow down a little)', 'sys'); return; }
+    if (msg.type === 'cmd') this.command(msg);
+    else if (msg.type === 'chaos') this.chaos(msg);
+    else if (msg.type === 'burst') this.burst();
+  }
 
-    const uptimeMs = Date.now() - startedAt;
-    if (uptimeMs > 10_000) crashCount = 0; 
-    else crashCount++;
+  command({ line, target }) {
+    if (typeof line !== 'string' || line.length > MAX_LINE) {
+      this.say(`(error) line too long (max ${MAX_LINE})`, 'err');
+      return;
+    }
+    const tokens = tokenize(line.trim());
+    if (tokens.length === 0) return;
+    const name = tokens[0].toLowerCase();
+    if (name === 'help') { this.say(HELP, 'sys'); return; }
+    if (!Object.hasOwn(COMMANDS, name)) { this.say(`(error) unknown command '${name}'. Type help.`, 'err'); return; }
+    const [argc, usage] = COMMANDS[name];
+    if (tokens.length !== argc) { this.say(`(error) usage: ${usage}`, 'err'); return; }
+    if (tokens.some((t) => Buffer.byteLength(t) > MAX_TOKEN)) {
+      this.say(`(error) argument too long (max ${MAX_TOKEN} bytes)`, 'err');
+      return;
+    }
+    tokens[0] = name;
+    const node = [1, 2, 3].includes(target) ? target : 0;
+    if (this.queued >= MAX_QUEUED) { this.say('(still working on earlier commands)', 'sys'); return; }
+    this.queued++;
+    this.queue = this.queue.then(async () => {
+      const result = await cluster.execute(tokens, node);
+      this.say(result.text, result.ok ? undefined : 'err');
+      if (result.node) this.say(`answered by node ${result.node}`, 'sys');
+    }).catch((e) => {
+      log('command failed', e.message);
+      this.say('(error) could not run that command', 'err');
+    }).finally(() => { this.queued--; });
+  }
 
-    const delay = Math.min(30_000, 1000 * 2 ** crashCount);
-    log(`respawning backend in ${delay}ms (crashCount=${crashCount})`);
-    setTimeout(spawnBackend, delay);
-  });
+  chaos({ action, node }) {
+    const now = Date.now();
+    if (now - lastChaos < CHAOS_COOLDOWN_MS) {
+      this.say('(the cluster is shared: wait a few seconds between actions)', 'sys');
+      return;
+    }
+    let done = false;
+    if (action === 'heal') { cluster.heal(); done = true; }
+    else if (action === 'kill') done = cluster.kill(node);
+    else if (action === 'freeze') done = cluster.freeze(node);
+    else if (action === 'restart') done = cluster.thaw(node) || cluster.restart(node);
+    if (done) lastChaos = now;
+  }
 
-  waitForBackendReady(Date.now() + 5000);
+  burst() {
+    const now = Date.now();
+    if (now - lastBurst < BURST_COOLDOWN_MS) {
+      this.say('(someone just ran a burst: wait a few seconds)', 'sys');
+      return;
+    }
+    lastBurst = now;
+    cluster.burst(BURST_SIZE).then(({ node, written }) => {
+      if (!node) this.say('(error) no leader to write to', 'err');
+      else this.say(`${written} of ${BURST_SIZE} writes committed by node ${node}`, 'sys');
+    }).catch((e) => log('burst failed', e.message));
+  }
+
+  close() {
+    if (this.closed) return;
+    this.closed = true;
+    clearTimeout(this.idle);
+    sessions.delete(this);
+    const n = (perIp.get(this.ip) || 1) - 1;
+    if (n <= 0) perIp.delete(this.ip); else perIp.set(this.ip, n);
+    this.ws.close();
+  }
 }
 
-setInterval(() => {
-  if (!backendChild) return;
-  log('scheduled reset: recycling backend + wiping AOF');
-  wipeAofOnRestart = true;
-  backendChild.kill('SIGTERM');
-  setTimeout(() => { if (backendChild) backendChild.kill('SIGKILL'); }, 3000);
-}, RESET_INTERVAL_MS);
+// Render sits behind Cloudflare, which sets CF-Connecting-IP itself. The first
+// X-Forwarded-For entry is written by the visitor and must not be trusted.
+function clientIp(req) {
+  const cf = req.headers['cf-connecting-ip'];
+  if (process.env.RENDER && typeof cf === 'string' && net.isIP(cf)) return cf;
+  return req.socket.remoteAddress;
+}
 
-// ---------------------------------------------------------------------------
-// Static file serving
-// ---------------------------------------------------------------------------
+function originAllowed(req) {
+  const { origin } = req.headers;
+  if (!origin) return true;
+  const allow = (process.env.ALLOWED_ORIGINS || '').split(',').map((s) => s.trim()).filter(Boolean);
+  if (allow.length) return allow.includes(origin);
+  try { return new URL(origin).host === req.headers.host; } catch { return false; }
+}
 
-const PUBLIC_DIR = path.join(__dirname, '..', 'public');
+const PUBLIC = path.join(__dirname, '..', 'public');
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8' };
-
-const SECURITY_HEADERS = {
+const HEADERS = {
   'Content-Security-Policy': "default-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'",
   'X-Content-Type-Options': 'nosniff',
   'X-Frame-Options': 'DENY',
@@ -268,185 +227,42 @@ const SECURITY_HEADERS = {
   'Permissions-Policy': 'geolocation=(), microphone=(), camera=()',
 };
 
-function serveStatic(req, res) {
-  let reqPath = req.url.split('?')[0];
-  if (reqPath === '/') reqPath = '/index.html';
-  const filePath = path.join(PUBLIC_DIR, reqPath);
-
-  if (!filePath.startsWith(PUBLIC_DIR)) { res.writeHead(400); res.end('bad request'); return; }
-
-  fs.readFile(filePath, (err, data) => {
-    if (err) { res.writeHead(404, SECURITY_HEADERS); res.end('not found'); return; }
-    const ext = path.extname(filePath);
-    res.writeHead(200, { ...SECURITY_HEADERS, 'Content-Type': MIME[ext] || 'application/octet-stream' });
+const server = http.createServer((req, res) => {
+  let url = req.url.split('?')[0];
+  // liveness of this process only: visitors killing nodes must not restart the container
+  if (url === '/healthz') { res.writeHead(200); res.end('ok'); return; }
+  if (url === '/') url = '/index.html';
+  const file = path.join(PUBLIC, url);
+  if (!file.startsWith(PUBLIC + path.sep)) { res.writeHead(400); res.end('bad request'); return; }
+  fs.readFile(file, (err, data) => {
+    if (err) { res.writeHead(404, HEADERS); res.end('not found'); return; }
+    res.writeHead(200, { ...HEADERS, 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream' });
     res.end(data);
   });
-}
-
-const httpServer = http.createServer(serveStatic);
-const wss = new WebSocket.Server({ noServer: true, maxPayload: 4096 });
-
-const activeSessions = new Set();
-const connectionsPerIp = new Map(); 
-
-function clientIp(req) {
-  const xff = req.headers['x-forwarded-for'];
-  if (xff) return xff.split(',')[0].trim();
-  return req.socket.remoteAddress;
-}
-
-function originAllowed(req) {
-  const origin = req.headers.origin;
-  if (!origin) return true; 
-  const allowlist = (process.env.ALLOWED_ORIGINS || '').split(',').map((s) => s.trim()).filter(Boolean);
-  if (allowlist.length > 0) return allowlist.includes(origin);
-  try {
-    const originHost = new URL(origin).host;
-    return originHost === req.headers.host;
-  } catch { return false; }
-}
-
-httpServer.on('upgrade', (req, socket, head) => {
-  if (req.url !== '/ws') { socket.destroy(); return; }
-  if (!originAllowed(req)) { log('rejected upgrade: bad origin', req.headers.origin); socket.destroy(); return; }
-
-  const ip = clientIp(req);
-  if (activeSessions.size >= MAX_GLOBAL_CONNECTIONS) {
-    socket.write('HTTP/1.1 503 Service Unavailable\r\n\r\n'); socket.destroy(); return;
-  }
-  if ((connectionsPerIp.get(ip) || 0) >= MAX_CONNECTIONS_PER_IP) {
-    socket.write('HTTP/1.1 429 Too Many Requests\r\n\r\n'); socket.destroy(); return;
-  }
-
-  wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req, ip));
 });
 
-class Session {
-  constructor(ws, ip) {
-    this.ws = ws;
-    this.ip = ip;
-    this.backendSocket = null;
-    this.recvBuf = Buffer.alloc(0);
-    this.cmdTimestamps = [];
-    this.idleTimer = null;
-    this.destroyed = false;
+const wss = new WebSocket.Server({ noServer: true, maxPayload: 4096 });
+server.on('upgrade', (req, socket, head) => {
+  socket.on('error', () => socket.destroy());
+  const ip = clientIp(req);
+  let refuse = null;
+  if (req.url !== '/ws' || !originAllowed(req)) refuse = '403 Forbidden';
+  else if (sessions.size >= MAX_SESSIONS) refuse = '503 Service Unavailable';
+  else if ((perIp.get(ip) || 0) >= MAX_PER_IP) refuse = '429 Too Many Requests';
+  if (refuse) { socket.end(`HTTP/1.1 ${refuse}\r\nConnection: close\r\n\r\n`); return; }
+  wss.handleUpgrade(req, socket, head, (ws) => new Session(ws, ip));
+});
 
-    connectionsPerIp.set(ip, (connectionsPerIp.get(ip) || 0) + 1);
-    activeSessions.add(this);
-
-    ws.send(sanitizeForDisplay(HELP_TEXT));
-    this.armIdleTimer();
-
-    ws.on('message', (data) => this.onMessage(data));
-    ws.on('close', () => this.destroy());
-    ws.on('error', () => this.destroy());
-  }
-
-  armIdleTimer() {
-    clearTimeout(this.idleTimer);
-    this.idleTimer = setTimeout(() => {
-      this.send('(closing idle connection)');
-      this.destroy();
-    }, IDLE_TIMEOUT_MS);
-  }
-
-  send(text) {
-    if (this.ws.readyState === WebSocket.OPEN) this.ws.send(text);
-  }
-
-  notifyBackendDown() {
-    if (this.backendSocket) { this.backendSocket.destroy(); this.backendSocket = null; }
-    this.send('(the demo server is restarting - your next command will reconnect automatically)');
-  }
-
-  rateLimited() {
-    const now = Date.now();
-    this.cmdTimestamps = this.cmdTimestamps.filter((t) => now - t < RATE_LIMIT_WINDOW_MS);
-    if (this.cmdTimestamps.length >= RATE_LIMIT_MAX_CMDS) return true;
-    this.cmdTimestamps.push(now);
-    return false;
-  }
-
-  ensureBackendSocket() {
-    if (this.backendSocket) return this.backendSocket;
-    const sock = net.connect(BACKEND_PORT, BACKEND_HOST);
-    sock.on('data', (chunk) => this.onBackendData(chunk));
-    sock.on('error', () => { this.send('(error) lost connection to backend'); this.backendSocket = null; });
-    sock.on('close', () => { this.backendSocket = null; });
-    this.backendSocket = sock;
-    return sock;
-  }
-
-  onBackendData(chunk) {
-    this.recvBuf = Buffer.concat([this.recvBuf, chunk]);
-    while (this.recvBuf.length >= 4) {
-      const len = this.recvBuf.readUInt32LE(0);
-      if (this.recvBuf.length < 4 + len) break; 
-      const body = this.recvBuf.subarray(4, 4 + len);
-      this.recvBuf = this.recvBuf.subarray(4 + len);
-      try {
-        this.send(decodeResponse(body));
-      } catch (e) {
-        this.send('(error) could not decode server response');
-      }
-    }
-  }
-
-  onMessage(data) {
-    if (this.destroyed) return;
-    this.armIdleTimer();
-
-    if (!backendReady) { this.send('(the demo server is warming up, try again in a few seconds)'); return; }
-    if (this.rateLimited()) { this.send('(rate limit exceeded - slow down a little)'); return; }
-
-    const line = data.toString('utf8', 0, Math.min(data.length, MAX_LINE_LEN));
-    if (data.length > MAX_LINE_LEN) { this.send(`(error) line too long (max ${MAX_LINE_LEN} bytes)`); return; }
-
-    const trimmed = line.trim();
-    if (trimmed.length === 0) return;
-    if (trimmed === 'help') { this.send(HELP_TEXT); return; }
-
-    const tokens = tokenize(trimmed);
-    if (tokens.length === 0) return;
-    if (tokens.length > MAX_TOKENS) { this.send(`(error) too many arguments (max ${MAX_TOKENS})`); return; }
-    if (tokens.some((t) => t.length > MAX_TOKEN_LEN)) { this.send(`(error) argument too long (max ${MAX_TOKEN_LEN} bytes)`); return; }
-
-    const spec = COMMANDS[tokens[0].toLowerCase()];
-    if (!spec) { this.send(`(error) unknown command '${tokens[0]}'. Type 'help' for the command list.`); return; }
-    tokens[0] = tokens[0].toLowerCase();
-    if (tokens.length !== spec.argc) { this.send(`(error) wrong number of arguments. usage: ${spec.usage}`); return; }
-
-    try {
-      const req = encodeRequest(tokens);
-      this.ensureBackendSocket().write(req);
-    } catch (e) {
-      this.send('(error) could not send command to backend');
-    }
-  }
-
-  destroy() {
-    if (this.destroyed) return;
-    this.destroyed = true;
-    clearTimeout(this.idleTimer);
-    if (this.backendSocket) this.backendSocket.destroy();
-    try { this.ws.close(); } catch (e) { /* already closing */ }
-    activeSessions.delete(this);
-    const n = (connectionsPerIp.get(this.ip) || 1) - 1;
-    if (n <= 0) connectionsPerIp.delete(this.ip); else connectionsPerIp.set(this.ip, n);
-  }
-}
-
-wss.on('connection', (ws, req, ip) => new Session(ws, ip));
-
-httpServer.listen(PORT, () => log(`listening on :${PORT}`));
-spawnBackend();
+cluster.start();
+setInterval(() => {
+  nextReset = Date.now() + RESET_MS;
+  cluster.reset().catch((e) => log('reset failed', e.message));
+}, RESET_MS);
+server.listen(PORT, () => log(`listening on :${PORT}`));
 
 function shutdown() {
-  shuttingDown = true;
-  log('shutting down');
-  if (backendChild) backendChild.kill('SIGTERM');
-  httpServer.close(() => process.exit(0));
-  setTimeout(() => process.exit(0), 3000).unref();
+  cluster.stop();
+  process.exit(0);
 }
 process.on('SIGTERM', shutdown);
 process.on('SIGINT', shutdown);

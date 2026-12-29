@@ -20,3 +20,8 @@ as possible.
 ## Deployment
 
 - A Raft mode for the Helm chart, with a way for clients to find the leader.
+
+## Standalone group commit
+
+With `--fsync always`, standalone mode syncs once per connection read. Syncing once per
+event-loop pass, before any replies are sent, should raise pipelined write throughput.
