@@ -51,6 +51,7 @@
 /benchmark
 /raft_sim
 /raft_mutant
+/bench-data/
 
 # AOF log
 /aof.log

@@ -1,0 +1,54 @@
+# Long-running chaos, on top of the per-push checks in ci.yml.
+name: soak
+on:
+  schedule:
+    - cron: "30 20 * * *"   # 02:00 IST
+  workflow_dispatch:
+
+jobs:
+  simulator:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - run: make raft_sim
+      # a different block of seeds every run; a failure prints its replay command.
+      # --seed must come before --seeds.
+      - run: ./raft_sim --seed $((GITHUB_RUN_NUMBER * 1000000)) --seeds 100000
+      - run: make raft-mutants
+      - name: the demo still works
+        run: python3 tools/raft_demo.py
+
+  jepsen:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: jepsen/go.mod
+      - run: make server
+      - run: cd jepsen && go build -o ../flux-jepsen .
+      - name: every Raft scenario on 10 seeds
+        run: |
+          scenarios=$(./flux-jepsen -list | awk '$1 ~ /^raft-/ {print $1}')
+          test -n "$scenarios"
+          failed=0
+          for n in $(seq 1 10); do
+            seed=$((GITHUB_RUN_NUMBER * 100 + n))
+            for s in $scenarios; do
+              out=soak-results/$seed
+              if ! ./flux-jepsen -server ./server -scenario "$s" -seed "$seed" -out "$out"; then
+                echo "::error::$s failed with seed $seed"
+                failed=1
+              else
+                rm -rf "$out/$s"   # keep only the evidence of failures
+              fi
+            done
+          done
+          exit $failed
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: soak-failures
+          path: soak-results
