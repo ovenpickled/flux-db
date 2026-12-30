@@ -61,6 +61,7 @@ test: server client test_avl test_offset test_heap test_wal test_metrics benchma
 	./test_avl && ./test_offset && ./test_heap && ./test_wal && ./test_metrics
 	./raft_sim
 	python3 tests/test_cmds.py
+	python3 tests/test_client.py
 	python3 tests/test_persistence.py
 	python3 tests/test_metrics.py
 	python3 tests/test_replication.py

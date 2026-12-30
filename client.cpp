@@ -83,7 +83,7 @@ enum {
     TAG_ARR = 5,    // array
 };
 
-static int32_t print_response(const uint8_t *data, size_t size) {
+static int32_t print_response(const uint8_t *data, size_t size, bool &has_error) {
   if (size < 1) {
     msg("bad response");
     return -1;
@@ -106,6 +106,7 @@ static int32_t print_response(const uint8_t *data, size_t size) {
           msg("bad response");
           return -1;
         }
+        has_error = true;
         printf("(err) %d %.*s\n", code, len, &data[1 + 8]);
         return 1 + 8 + len;
       }
@@ -157,7 +158,7 @@ static int32_t print_response(const uint8_t *data, size_t size) {
         printf("(arr) len=%u\n", len);
         size_t arr_bytes = 1 + 4;
         for (uint32_t i = 0; i < len; ++i) {
-          int32_t rv = print_response(&data[arr_bytes], size - arr_bytes);
+          int32_t rv = print_response(&data[arr_bytes], size - arr_bytes, has_error);
           if (rv < 0) {
             return rv;
           }
@@ -203,12 +204,13 @@ static int32_t read_res(int fd) {
 	}
 
 	// print the result
-  int32_t rv = print_response((uint8_t *)rbuf.data() + 4, len);
+  bool has_error = false;
+  int32_t rv = print_response((uint8_t *)rbuf.data() + 4, len, has_error);
   if (rv > 0 && (uint32_t)rv != len) {
     msg("bad response");
     rv = -1;
   }
-  return rv;
+  return rv > 0 && !has_error ? 0 : -1;
 }
 
 
@@ -247,16 +249,7 @@ int main(int argc, char **argv) {
 	for (int i = 1; i < argc; ++i) {
 		cmd.push_back(argv[i]);
 	}
-	int32_t err = send_req(fd, cmd);
-	if (err) {
-		goto L_DONE;
-	}
-	err = read_res(fd);
-	if (err) {
-		goto L_DONE;
-	}
-
-L_DONE:
+	bool ok = send_req(fd, cmd) == 0 && read_res(fd) == 0;
 	close(fd);
-	return 0;
+	return ok ? 0 : 1;
 }

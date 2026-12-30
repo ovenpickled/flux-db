@@ -111,7 +111,8 @@ Once the server is running on port 1234, use the client to connect:
 | `--raft-snapshot-entries N` | `FLUX_RAFT_SNAPSHOT_ENTRIES` | `10000` | snapshot and compact after this many applied entries (0: off) |
 | `--raft-snapshot-bytes N` | `FLUX_RAFT_SNAPSHOT_BYTES` | `67108864` | ...or after this much log (0: off) |
 
-The client reads `FLUX_HOST` / `FLUX_PORT` (default `127.0.0.1:1234`).
+The client reads `FLUX_HOST` / `FLUX_PORT` (default `127.0.0.1:1234`). It exits 0 on
+a successful reply (including `(nil)`) and non-zero on a server error or network failure.
 
 > **Upgrading:** the old text `aof.log` is not read. The server refuses to start on a file that isn't a Flux WAL rather than misparse it.
 
