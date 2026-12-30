@@ -10,7 +10,7 @@
 
 Every data structure is implemented by hand, no external dependencies.
 
-The server handles multiple concurrent clients over TCP using a non-blocking, event-driven loop with `poll()`. A background thread pool handles slow work like large deletions and AOF flushing without stalling the main loop. Data survives restarts via a binary, CRC-checked write-ahead log (WAL).
+The server handles multiple concurrent clients over TCP using a non-blocking, event-driven loop with `poll()`. A background thread pool handles slow work like large deletions and WAL fsync without stalling the main loop. Data survives restarts via a binary, CRC-checked write-ahead log (WAL).
 
 **Supported commands:** `get` · `set` · `del` · `keys` · `pexpire` · `pttl` · `zadd` · `zrem` · `zscore` · `zquery` · `append` · `pexpireat`
 
@@ -18,17 +18,10 @@ The server handles multiple concurrent clients over TCP using a non-blocking, ev
 
 ## Demo
 
-> 📹 _Terminal recording_
->
-> ![Demo](docs/demo.gif)
+**[Try the live cluster](https://flux-db.onrender.com/)**: kill the leader and watch it recover.
 
-> 🖼️ _Screenshots_
->
-> ![Screenshot](docs/screenshot1.png)
-> *SET · GET · TTL expiry · sorted set operations across a live server/client session*
-> 
-> ![Screenshot](docs/screenshot2.png)
-> *Keys restored on startup via AOF replay*
+![Three-node cluster](docs/cluster.png)
+![Failover with one node down](docs/failover.png)
 ---
 
 ## How It Works
@@ -75,15 +68,15 @@ The server handles multiple concurrent clients over TCP using a non-blocking, ev
 
 **Docker (recommended):**
 ```bash
-docker pull awwyan/fluxdb
-docker run -p 1234:1234 awwyan/fluxdb
+docker run -d --name fluxdb -p 1234:1234 -v fluxdb-data:/data awwyan/fluxdb
+docker exec fluxdb ./client set foo bar
 ```
 
 **Binary (Linux x86_64):**
 
 Download the latest release from the [releases page](https://github.com/ovenpickled/flux-db/releases).
 ```bash
-tar -xzf fluxdb-v1.0.0-linux-x86_64.tar.gz
+tar -xzf fluxdb-v2.0.0-linux-x86_64.tar.gz
 ./server
 ```
 
